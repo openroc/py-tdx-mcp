@@ -378,18 +378,18 @@ async def main():
     import argparse
     parser = argparse.ArgumentParser(description="TDX MCP Server")
     parser.add_argument("--http", action="store_true", help="启用 HTTP 模式")
-    parser.add_argument("--port", type=int, default=3100, help="端口")
+    parser.add_argument("--port", type=int, nargs="+", default=[3100], help="端口（可指定多个，如 3100 3101）")
     parser.add_argument("--dll-path", type=str, default="", help="TQ DLL 路径")
     parser.add_argument("--log-level", default="INFO", choices=["DEBUG", "INFO", "WARN", "ERROR"])
     args = parser.parse_args()
 
     logger = setup_logging(args.log_level)
     config = Config.from_env()
-    config.port = args.port
+    config.ports = args.port
     if args.dll_path:
         config.dll_path = args.dll_path
 
-    logger.info(f"TDX MCP Server 启动 (port={config.port})")
+    logger.info(f"TDX MCP Server 启动 (ports={config.ports})")
 
     pool = PoolManager(config)
 
@@ -397,9 +397,12 @@ async def main():
     app = await init_app(config, pool, logger)
     runner = web.AppRunner(app)
     await runner.setup()
-    site = web.TCPSite(runner, config.host, config.port)
-    await site.start()
-    logger.info(f"服务运行在 http://{config.host}:{config.port}")
+    sites = []
+    for p in config.ports:
+        site = web.TCPSite(runner, config.host, p)
+        await site.start()
+        sites.append(site)
+        logger.info(f"服务运行在 http://{config.host}:{p}")
 
     # 后台初始化工作进程池，不阻塞服务器
     asyncio.create_task(pool.start())
