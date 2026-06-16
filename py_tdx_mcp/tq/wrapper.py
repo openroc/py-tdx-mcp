@@ -188,7 +188,13 @@ class TqWrapper:
             self._run_id, _b(market), _b(start_str), _b(end_str), count, timeout))
 
     def get_sector_list(self, list_type: int = 0) -> dict:
-        return self._call_no_retry(lambda: self._lib.GetBlockListInStr(self._run_id, list_type))
+        r = self._call_no_retry(lambda: self._lib.GetBlockListInStr(self._run_id, list_type))
+        sectors = r.get("Value", r.get("Data", []))
+        if not isinstance(sectors, list):
+            return {"ErrorId": "0", "Data": []}
+        if list_type == 0:
+            sectors = [s.replace('.1', '.SH').replace('.0', '.SZ').replace('.2', '.BJ') if isinstance(s, str) else s for s in sectors]
+        return {"ErrorId": "0", "Data": sectors}
 
     def get_stock_list_in_sector(self, block_code: str, block_type: int = 0, list_type: int = 0) -> dict:
         if block_type == 1:
