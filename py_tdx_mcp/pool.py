@@ -69,24 +69,12 @@ class PoolManager:
             task_queue=self.task_queue,
             result_queue=self.result_queue,
         )
-        info = WorkerInfo(id=worker_id, process=process, state=WorkerState.INITIALIZING)
+        info = WorkerInfo(id=worker_id, process=process, state=WorkerState.IDLE)
         self.workers[worker_id] = info
         process.start()
-
-        loop = asyncio.get_event_loop()
-        try:
-            result = await loop.run_in_executor(
-                None, lambda: self.result_queue.get(timeout=30)
-            )
-            if result.id == -1 and not result.success:
-                return None
-        except (queue.Empty, Exception):
-            return None
-
-        info.state = WorkerState.IDLE
         return worker_id
 
-    async def submit(self, method: str, *args, **kwargs) -> dict:
+    async def submit(self, method: str, *args, _timeout: int = 30, **kwargs) -> dict:
         if not self._running:
             return {"ErrorId": "-1", "Error": "Pool not running"}
 
@@ -100,7 +88,7 @@ class PoolManager:
         self.task_queue.put(task)
 
         try:
-            result = await asyncio.wait_for(future, timeout=30)
+            result = await asyncio.wait_for(future, timeout=_timeout)
             return result if isinstance(result, dict) else {"ErrorId": "0", "Data": result}
         except asyncio.TimeoutError:
             self._pending.pop(task_id, None)

@@ -113,9 +113,31 @@ async def route_tool_call(pool: PoolManager, name: str, args: dict) -> dict:
     if name == "get_market_snapshot":
         return await pool.submit("get_market_snapshot", args.get("stockCode", ""), args.get("fieldList", []))
 
-    # get_market_updown_count - 通过 get_trading_dates 实现
+    # get_market_updown_count - 聚合三大指数涨跌家数
     if name == "get_market_updown_count":
-        return await pool.submit("get_trading_calendar", "SH", "", "")
+        indices = ["000001.SH", "399001.SZ", "899050.BJ"]
+        labels = ["Shanghai", "Shenzhen", "Beijing"]
+        snaps = []
+        for code in indices:
+            r = await pool.submit("get_market_snapshot", code, [])
+            snaps.append(r if isinstance(r, dict) else {})
+        def to_val(snap: dict, field: str) -> int:
+            value = snap.get("Value", snap)
+            if isinstance(value, dict):
+                return int(value.get(field, 0))
+            return 0
+        result = {}
+        total_up = 0
+        total_down = 0
+        for i, label in enumerate(labels):
+            up = to_val(snaps[i], "UpHome")
+            down = to_val(snaps[i], "DownHome")
+            result[label] = {"upHome": up, "downHome": down}
+            total_up += up
+            total_down += down
+        result["Total"] = {"upHome": total_up, "downHome": total_down}
+        result["ErrorId"] = "0"
+        return result
 
     # get_stock_list
     if name == "get_stock_list":
@@ -137,7 +159,7 @@ async def route_tool_call(pool: PoolManager, name: str, args: dict) -> dict:
 
     # get_divid_factors
     if name == "get_divid_factors":
-        return await pool.submit("get_trading_calendar",
+        return await pool.submit("get_divid_factors",
                                   args.get("stockCode", ""),
                                   args.get("startTime", ""),
                                   args.get("endTime", ""))
@@ -155,11 +177,14 @@ async def route_tool_call(pool: PoolManager, name: str, args: dict) -> dict:
 
     # get_sector_list
     if name == "get_sector_list":
-        return await pool.submit("get_sector_list")
+        return await pool.submit("get_sector_list", args.get("listType", 0))
 
     # get_stock_list_in_sector
     if name == "get_stock_list_in_sector":
-        return await pool.submit("get_stock_list_in_sector", args.get("blockCode", ""))
+        return await pool.submit("get_stock_list_in_sector",
+                                  args.get("blockCode", ""),
+                                  args.get("blockType", 0),
+                                  args.get("listType", 0))
 
     # get_stock_info
     if name == "get_stock_info":
@@ -167,8 +192,6 @@ async def route_tool_call(pool: PoolManager, name: str, args: dict) -> dict:
 
     # get_financial_data - type 1
     if name == "get_financial_data":
-        # 需要传 run_id，但 wrapper 无法获取，所以需要特殊处理
-        # 这里只返回错误，让客户端知道需要通过其他方式
         return await pool.submit("get_financial_data",
                                 args.get("stockList", []),
                                 args.get("fieldList", []),
@@ -192,13 +215,14 @@ async def route_tool_call(pool: PoolManager, name: str, args: dict) -> dict:
                                 args.get("startTime", ""),
                                 args.get("endTime", ""))
 
-    # get_gpjy_value_by_date - type 4
+    # get_gpjy_value_by_date - type 3 + date field
     if name == "get_gpjy_value_by_date":
+        y, md = args.get("year", 0), args.get("mmdd", 0)
+        date_str = f"{y}{md:02d}" if md else f"{y}0101"
         return await pool.submit("get_gpjy_value_by_date",
                                 args.get("stockList", []),
                                 args.get("fieldList", []),
-                                args.get("year", 0),
-                                args.get("mmdd", 0))
+                                date_str)
 
     # get_bkjy_value - type 5
     if name == "get_bkjy_value":
@@ -208,13 +232,14 @@ async def route_tool_call(pool: PoolManager, name: str, args: dict) -> dict:
                                 args.get("startTime", ""),
                                 args.get("endTime", ""))
 
-    # get_bkjy_value_by_date - type 6
+    # get_bkjy_value_by_date - type 5 + date field
     if name == "get_bkjy_value_by_date":
+        y, md = args.get("year", 0), args.get("mmdd", 0)
+        date_str = f"{y}{md:02d}" if md else f"{y}0101"
         return await pool.submit("get_bkjy_value_by_date",
                                 args.get("stockList", []),
                                 args.get("fieldList", []),
-                                args.get("year", 0),
-                                args.get("mmdd", 0))
+                                date_str)
 
     # get_scjy_value - type 7
     if name == "get_scjy_value":
@@ -273,7 +298,7 @@ async def route_tool_call(pool: PoolManager, name: str, args: dict) -> dict:
 
     # delete_sector - UserBlockControl op_type=2
     if name == "delete_sector":
-        return await pool.submit("user_block_control", 2, args.get("blockCode", ""), "")
+        return await pool.submit("user_block_control", 2, args.get("blockCode", ""), "none")
 
     # rename_sector - UserBlockControl op_type=3
     if name == "rename_sector":
@@ -284,7 +309,7 @@ async def route_tool_call(pool: PoolManager, name: str, args: dict) -> dict:
 
     # clear_sector - UserBlockControl op_type=4
     if name == "clear_sector":
-        return await pool.submit("user_block_control", 4, args.get("blockCode", ""), "")
+        return await pool.submit("user_block_control", 4, args.get("blockCode", ""), "CLEAR")
 
     # get_relation
     if name == "get_relation":
@@ -292,7 +317,10 @@ async def route_tool_call(pool: PoolManager, name: str, args: dict) -> dict:
 
     # get_gb_info
     if name == "get_gb_info":
-        return await pool.submit("get_gb_info", args.get("stockCode", ""))
+        return await pool.submit("get_gb_info",
+                                  args.get("stockCode", ""),
+                                  args.get("dateList", []),
+                                  args.get("count", 1))
 
     # refresh_cache
     if name == "refresh_cache":

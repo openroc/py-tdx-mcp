@@ -35,7 +35,7 @@ _ffi.cdef("""
     const char* GetREPORTInStr(int runId, const char* code, int timeout);
     const char* GetSTOCKInStr(int runId, const char* code, int timeout);
     const char* GetBlockListInStr(int runId, int timeout);
-    const char* GetBlockStocksInStr(int runId, const char* blockCode, int timeout);
+    const char* GetBlockStocksInStr(int runId, const char* blockCode, int listType, int timeout);
     const char* GetProDataInStr(int runId, const char* jsonStr, int timeout);
     const char* GetCWDATAInStr(int runId, const char* code, const char* startTime, const char* endTime, int timeout);
     const char* ReFreshCacheAll(int runId, int timeout);
@@ -83,13 +83,14 @@ class TqWrapper:
         self._conn_file = None
         self._lib = None
         self._run_id = None
+        self._run_mode = -1
 
     def _create_conn_file(self) -> str:
         """创建连接文件"""
         ts = int(time.time() * 1000)
         rand = random.randint(100000, 999999)
         pid = os.getpid()
-        filename = f"tms_py_{ts}_{pid}_{rand}.py"
+        filename = f"tms_remote_{ts}_{pid}_{rand}.py"
         path = os.path.join(self.connection_dir, filename)
         with open(path, 'w') as f:
             f.write('')
@@ -113,9 +114,8 @@ class TqWrapper:
 
     def initialize(self) -> dict:
         self.load()
-        conn_file = self._create_conn_file()
-        # Keep connection file - don't delete it, TdxW.exe may access it during session
-        result = self._lib.InitConnect(_b(conn_file), _b(self.dll_path), 1, 311, 0)
+        self._create_conn_file()
+        result = self._lib.InitConnect(_b(self._conn_file), _b(self.dll_path), self._run_mode, 311, 0)
         data = _parse(result)
         if data.get("ErrorId") == "0" or data.get("ErrorId") == "12":
             self._run_id = int(data.get("run_id", "-1"))
@@ -125,191 +125,235 @@ class TqWrapper:
 
     def close(self):
         if self._lib and self._run_id is not None:
-            self._lib.CloseConnect(self._run_id, 1)
+            self._lib.CloseConnect(self._run_id, self._run_mode)
             self._run_id = None
 
-    def _reinitialize(self) -> dict:
-        """重新初始化连接"""
-        if self._lib and self._run_id is not None:
-            try:
-                self._lib.CloseConnect(self._run_id, 1)
-            except:
-                pass
-        self._run_id = None
-        conn_file = self._create_conn_file()
-        result = self._lib.InitConnect(_b(conn_file), _b(self.dll_path), 1, 311, 1)  # 1 = reInitialized
-        data = _parse(result)
-        if data.get("ErrorId") == "0" or data.get("ErrorId") == "12":
-            self._run_id = int(data.get("run_id", "-1"))
-        else:
-            self._run_id = -1
-        return data
+    def reinitialize(self) -> dict:
+        try:
+            self.close()
+        except Exception:
+            pass
+        self._cleanup_conn_file()
+        self._create_conn_file()
+        return self.initialize()
 
-    def _call_with_retry(self, func, *args) -> dict:
-        """调用DLL函数，如果返回ErrorId 6/7则重试一次"""
-        result = func(*args)
-        data = _parse(result)
-        if data.get("ErrorId") in ("6", "7"):
-            self._reinitialize()
-            if self._run_id and self._run_id > 0:
-                result = func(*args)
-                data = _parse(result)
-        return data
+    def _call_no_retry(self, func) -> dict:
+        result = func()
+        return _parse(result)
 
-    def get_stock_list(self, market: str, timeout: int = 30) -> dict:
-        return self._call_with_retry(lambda: self._lib.GetStockListInStr(self._run_id, _b(market), timeout))
+    @staticmethod
+    def _convert_time(t: str) -> str:
+        if not t:
+            return ''
+        if len(t) == 8:
+            return f"{t[:4]}-{t[4:6]}-{t[6:8]} 00:00:00"
+        if len(t) >= 14:
+            return f"{t[:4]}-{t[4:6]}-{t[6:8]} {t[8:10]}:{t[10:12]}:{t[12:14]}"
+        return t
+
+    @staticmethod
+    def _convert_suffix(code: str) -> str:
+        suffix_map = {'.SZ': '.0', '.SH': '.1', '.BJ': '.2'}
+        for old, new in suffix_map.items():
+            if code.endswith(old):
+                return code[:-len(old)] + new
+        return code
+
+    @staticmethod
+    def _restore_suffix(code: str) -> str:
+        suffix_map = {'.1': '.SH', '.0': '.SZ', '.2': '.BJ'}
+        for old, new in suffix_map.items():
+            if code.endswith(old):
+                return code[:-len(old)] + new
+        return code
+
+    def get_stock_list(self, market: str, list_type: int = 0) -> dict:
+        return self._call_no_retry(lambda: self._lib.GetStockListInStr(self._run_id, _b(market), list_type))
 
     def get_market_data(self, code: str, start_time: str, end_time: str, period: str,
-                        dividend_type: int = 0, count: int = -1, timeout: int = 30) -> dict:
-        def convert_time(t):
-            if not t:
-                return ''
-            if len(t) == 8:
-                return f"{t[:4]}-{t[4:6]}-{t[6:8]} 00:00:00"
-            return t
-        start_str = convert_time(start_time)
-        end_str = convert_time(end_time)
-        return self._call_with_retry(lambda: self._lib.GetHISDATsInStr(
+                        dividend_type: int = 0, count: int = -1, timeout: int = 60000) -> dict:
+        start_str = self._convert_time(start_time)
+        if not end_time:
+            from datetime import datetime
+            end_time = datetime.now().strftime("%Y%m%d%H%M%S")
+        end_str = self._convert_time(end_time)
+        return self._call_no_retry(lambda: self._lib.GetHISDATsInStr(
             self._run_id, _b(code), _b(start_str), _b(end_str), _b(period), dividend_type, count, timeout))
 
     def get_trading_calendar(self, market: str, start_time: str, end_time: str,
-                             count: int = -1, timeout: int = 30) -> dict:
-        def convert_time(t):
-            if not t:
-                return ''
-            if len(t) == 8:
-                return f"{t[:4]}-{t[4:6]}-{t[6:8]} 00:00:00"
-            return t
-        start_str = convert_time(start_time)
-        end_str = convert_time(end_time)
-        return self._call_with_retry(lambda: self._lib.GetTradeCalendarInStr(
+                             count: int = -1, timeout: int = 10000) -> dict:
+        start_str = self._convert_time(start_time)
+        end_str = self._convert_time(end_time)
+        return self._call_no_retry(lambda: self._lib.GetTradeCalendarInStr(
             self._run_id, _b(market), _b(start_str), _b(end_str), count, timeout))
 
-    def get_sector_list(self, timeout: int = 30) -> dict:
-        return self._call_with_retry(lambda: self._lib.GetBlockListInStr(self._run_id, timeout))
+    def get_sector_list(self, list_type: int = 0) -> dict:
+        return self._call_no_retry(lambda: self._lib.GetBlockListInStr(self._run_id, list_type))
 
-    def get_stock_list_in_sector(self, block_code: str, timeout: int = 30) -> dict:
-        return self._call_with_retry(lambda: self._lib.GetBlockStocksInStr(self._run_id, _b(block_code), timeout))
+    def get_stock_list_in_sector(self, block_code: str, block_type: int = 0, list_type: int = 0) -> dict:
+        if block_type == 1:
+            block_code = "BKCODE." + block_code
+        elif block_type == 2:
+            block_code = "QH." + block_code
+        return self._call_no_retry(lambda: self._lib.GetBlockStocksInStr(self._run_id, _b(block_code), list_type, 5000))
 
-    def get_stock_info(self, code: str, timeout: int = 30) -> dict:
-        return self._call_with_retry(lambda: self._lib.GetSTOCKInStr(self._run_id, _b(code), timeout))
+    def get_stock_info(self, code: str, timeout: int = 10000) -> dict:
+        return self._call_no_retry(lambda: self._lib.GetSTOCKInStr(self._run_id, _b(code), timeout))
 
-    def get_market_snapshot(self, code: str, timeout: int = 30) -> dict:
-        return self._call_with_retry(lambda: self._lib.GetREPORTInStr(self._run_id, _b(code), timeout))
+    def get_market_snapshot(self, code: str, fieldList: list | None = None, timeout: int = 60000) -> dict:
+        return self._call_no_retry(lambda: self._lib.GetREPORTInStr(self._run_id, _b(code), timeout))
 
-    def get_more_info(self, code: str, timeout: int = 30) -> dict:
-        return self._call_with_retry(lambda: self._lib.GetMoreInfoInStr(self._run_id, _b(code), timeout))
+    def get_more_info(self, code: str, timeout: int = 10000) -> dict:
+        return self._call_no_retry(lambda: self._lib.GetMoreInfoInStr(self._run_id, _b(code), timeout))
 
-    def get_relation(self, code: str, timeout: int = 30) -> dict:
-        return self._call_with_retry(lambda: self._lib.GetGPBlockInStr(self._run_id, _b(code), timeout))
+    def get_relation(self, code: str, timeout: int = 10000) -> dict:
+        return self._call_no_retry(lambda: self._lib.GetGPBlockInStr(self._run_id, _b(code), timeout))
 
-    def get_gb_info(self, code: str, timeout: int = 30) -> dict:
-        return self._call_with_retry(lambda: self._lib.GetGbInfoInStr(self._run_id, _b(code), timeout))
+    def get_gb_info(self, stock_code: str, date_list: list | None = None, count: int = 1, timeout: int = 10000) -> dict:
+        payload = {"stock_code": stock_code, "date_list": date_list or [], "count": count}
+        json_str = json.dumps(payload, ensure_ascii=False)
+        return self._call_no_retry(lambda: self._lib.GetGbInfoInStr(self._run_id, _b(json_str), timeout))
 
-    def refresh_cache(self, timeout: int = 30) -> dict:
-        return self._call_with_retry(lambda: self._lib.ReFreshCacheAll(self._run_id, timeout))
+    def refresh_cache(self, timeout: int = 60000) -> dict:
+        return self._call_no_retry(lambda: self._lib.ReFreshCacheAll(self._run_id, timeout))
 
-    def refresh_kline(self, codes: list[str], period: str, timeout: int = 30) -> dict:
-        return self._call_with_retry(lambda: self._lib.ReFreshCacheKLine(self._run_id, _b(",".join(codes)), _b(period), timeout))
+    def refresh_kline(self, codes: list[str], period: str, timeout: int = 60000) -> dict:
+        return self._call_no_retry(lambda: self._lib.ReFreshCacheKLine(self._run_id, _b(",".join(codes)), _b(period), timeout))
 
-    def get_financial_data(self, stock_list: list, field_list: list, start_time: str, end_time: str, report_type: str = "report_time", timeout: int = 30) -> dict:
-        json_str = json.dumps({
-            "id": self._run_id, "type": "1", "code": stock_list[0] if stock_list else "",
-            "table_list": field_list, "start_time": start_time, "end_time": end_time, "report_type": report_type
-        }, ensure_ascii=False)
-        return self._call_with_retry(lambda: self._lib.GetProDataInStr(self._run_id, _b(json_str), timeout))
+    def _prodata_multi(self, json_template: dict, stock_list: list, timeout: int = 10000) -> dict:
+        results = {}
+        for code in stock_list:
+            payload = json_template.copy()
+            payload["code"] = code
+            json_str = json.dumps(payload, ensure_ascii=False)
+            r = self._call_no_retry(lambda: self._lib.GetProDataInStr(self._run_id, _b(json_str), timeout))
+            if r.get("ErrorId") == "0" and "Data" in r:
+                results[code] = r["Data"]
+            elif r.get("ErrorId") != "0":
+                if "Errors" not in r:
+                    r = dict(r, Errors={})
+                results[code] = r.get("Data", r)
+        return results
+
+    def get_financial_data(self, stock_list: list, field_list: list, start_time: str, end_time: str,
+                           report_type: str = "report_time", timeout: int = 10000) -> dict:
+        if not stock_list:
+            return {"ErrorId": "-1", "Error": "stock_list is empty"}
+        start_str = self._convert_time(start_time)
+        end_str = self._convert_time(end_time)
+        tmpl = {"id": self._run_id, "type": "1", "code": "",
+                "table_list": field_list, "start_time": start_str, "end_time": end_str, "report_type": report_type}
+        results = self._prodata_multi(tmpl, stock_list, timeout)
+        return {"ErrorId": "0", "Data": results}
 
     def get_financial_data_by_date(self, stock_list: list, field_list: list, year: int, mmdd: int, timeout: int = 30) -> dict:
-        json_str = json.dumps({
-            "id": self._run_id, "type": "2", "code": stock_list[0] if stock_list else "",
-            "table_list": field_list, "year": year, "mmdd": mmdd
-        }, ensure_ascii=False)
-        return self._call_with_retry(lambda: self._lib.GetProDataInStr(self._run_id, _b(json_str), timeout))
+        if not stock_list:
+            return {"ErrorId": "-1", "Error": "stock_list is empty"}
+        tmpl = {"id": self._run_id, "type": "2", "code": "",
+                "table_list": field_list, "year": year, "mmdd": mmdd}
+        results = self._prodata_multi(tmpl, stock_list, timeout)
+        return {"ErrorId": "0", "Data": results}
 
     def get_gpjy_value(self, stock_list: list, field_list: list, start_time: str, end_time: str, timeout: int = 30) -> dict:
-        json_str = json.dumps({
-            "id": self._run_id, "type": "3", "code": stock_list[0] if stock_list else "",
-            "table_list": field_list, "start_time": start_time, "end_time": end_time
-        }, ensure_ascii=False)
-        return self._call_with_retry(lambda: self._lib.GetProDataInStr(self._run_id, _b(json_str), timeout))
+        if not stock_list:
+            return {"ErrorId": "-1", "Error": "stock_list is empty"}
+        start_str = self._convert_time(start_time)
+        end_str = self._convert_time(end_time)
+        tmpl = {"id": self._run_id, "type": "3", "code": "",
+                "table_list": field_list, "start_time": start_str, "end_time": end_str}
+        results = self._prodata_multi(tmpl, stock_list, timeout)
+        return {"ErrorId": "0", "Data": results}
 
-    def get_gpjy_value_by_date(self, stock_list: list, field_list: list, year: int, mmdd: int, timeout: int = 30) -> dict:
-        json_str = json.dumps({
-            "id": self._run_id, "type": "4", "code": stock_list[0] if stock_list else "",
-            "table_list": field_list, "year": year, "mmdd": mmdd
-        }, ensure_ascii=False)
-        return self._call_with_retry(lambda: self._lib.GetProDataInStr(self._run_id, _b(json_str), timeout))
+    def get_gpjy_value_by_date(self, stock_list: list, field_list: list, date: str, timeout: int = 30) -> dict:
+        if not stock_list:
+            return {"ErrorId": "-1", "Error": "stock_list is empty"}
+        tmpl = {"id": self._run_id, "type": "3", "code": "",
+                "table_list": field_list, "date": date}
+        results = self._prodata_multi(tmpl, stock_list, timeout)
+        return {"ErrorId": "0", "Data": results}
 
     def get_bkjy_value(self, stock_list: list, field_list: list, start_time: str, end_time: str, timeout: int = 30) -> dict:
-        json_str = json.dumps({
-            "id": self._run_id, "type": "5", "code": stock_list[0] if stock_list else "",
-            "table_list": field_list, "start_time": start_time, "end_time": end_time
-        }, ensure_ascii=False)
-        return self._call_with_retry(lambda: self._lib.GetProDataInStr(self._run_id, _b(json_str), timeout))
+        if not stock_list:
+            return {"ErrorId": "-1", "Error": "stock_list is empty"}
+        start_str = self._convert_time(start_time)
+        end_str = self._convert_time(end_time)
+        tmpl = {"id": self._run_id, "type": "5", "code": "",
+                "table_list": field_list, "start_time": start_str, "end_time": end_str}
+        results = self._prodata_multi(tmpl, stock_list, timeout)
+        return {"ErrorId": "0", "Data": results}
 
-    def get_bkjy_value_by_date(self, stock_list: list, field_list: list, year: int, mmdd: int, timeout: int = 30) -> dict:
-        json_str = json.dumps({
-            "id": self._run_id, "type": "6", "code": stock_list[0] if stock_list else "",
-            "table_list": field_list, "year": year, "mmdd": mmdd
-        }, ensure_ascii=False)
-        return self._call_with_retry(lambda: self._lib.GetProDataInStr(self._run_id, _b(json_str), timeout))
+    def get_bkjy_value_by_date(self, stock_list: list, field_list: list, date: str, timeout: int = 30) -> dict:
+        if not stock_list:
+            return {"ErrorId": "-1", "Error": "stock_list is empty"}
+        tmpl = {"id": self._run_id, "type": "5", "code": "",
+                "table_list": field_list, "date": date}
+        results = self._prodata_multi(tmpl, stock_list, timeout)
+        return {"ErrorId": "0", "Data": results}
 
     def get_scjy_value(self, field_list: list, start_time: str, end_time: str, timeout: int = 30) -> dict:
-        json_str = json.dumps({
-            "id": self._run_id, "type": "7", "table_list": field_list,
-            "start_time": start_time, "end_time": end_time
-        }, ensure_ascii=False)
-        return self._call_with_retry(lambda: self._lib.GetProDataInStr(self._run_id, _b(json_str), timeout))
+        start_str = self._convert_time(start_time)
+        end_str = self._convert_time(end_time)
+        payload = {
+            "id": self._run_id, "type": "7", "code": "999999.SH",
+            "table_list": field_list, "start_time": start_str, "end_time": end_str
+        }
+        json_str = json.dumps(payload, ensure_ascii=False)
+        return self._call_no_retry(lambda: self._lib.GetProDataInStr(self._run_id, _b(json_str), timeout))
 
     def get_scjy_value_by_date(self, field_list: list, year: int, mmdd: int, timeout: int = 30) -> dict:
-        json_str = json.dumps({
-            "id": self._run_id, "type": "8", "table_list": field_list, "year": year, "mmdd": mmdd
-        }, ensure_ascii=False)
-        return self._call_with_retry(lambda: self._lib.GetProDataInStr(self._run_id, _b(json_str), timeout))
+        payload = {
+            "id": self._run_id, "type": "8", "code": "999999.SH",
+            "table_list": field_list, "year": year, "mmdd": mmdd
+        }
+        json_str = json.dumps(payload, ensure_ascii=False)
+        return self._call_no_retry(lambda: self._lib.GetProDataInStr(self._run_id, _b(json_str), timeout))
 
     def get_gp_one_data(self, stock_list: list, field_list: list, timeout: int = 30) -> dict:
-        json_str = json.dumps({
-            "id": self._run_id, "type": "9", "code": stock_list[0] if stock_list else "", "table_list": field_list
-        }, ensure_ascii=False)
-        return self._call_with_retry(lambda: self._lib.GetProDataInStr(self._run_id, _b(json_str), timeout))
+        if not stock_list:
+            return {"ErrorId": "-1", "Error": "stock_list is empty"}
+        tmpl = {"id": self._run_id, "type": "9", "code": "", "table_list": field_list}
+        results = self._prodata_multi(tmpl, stock_list, timeout)
+        return {"ErrorId": "0", "Data": results}
 
     def send_user_block(self, stocks: list, block_code: str, block_name: str, op_type: int, timeout: int = 30) -> dict:
         stocks_str = ",".join(stocks) if stocks else ""
-        return self._call_with_retry(lambda: self._lib.UserBlockControl(self._run_id, op_type, _b(stocks_str), _b(block_name), timeout))
+        return self._call_no_retry(lambda: self._lib.UserBlockControl(self._run_id, op_type, _b(stocks_str), _b(block_name), timeout))
 
-    def send_message(self, msg: str, timeout: int = 30) -> dict:
-        return self._call_with_retry(lambda: self._lib.TdxFuncMain(self._run_id, 1, _b(msg), timeout))
+    def send_message(self, msg: str, timeout: int = 5000) -> dict:
+        return self._call_no_retry(lambda: self._lib.SetResToMain(self._run_id, self._run_mode, _b("MSG||" + msg), timeout))
 
-    def get_cb_info(self, code: str, timeout: int = 30) -> dict:
-        return self._call_with_retry(lambda: self._lib.GetCBINFOInStr(self._run_id, _b(code), timeout))
+    def get_cb_info(self, code: str, timeout: int = 10000) -> dict:
+        return self._call_no_retry(lambda: self._lib.GetCBINFOInStr(self._run_id, _b(code), timeout))
 
-    def get_ipo_info(self, ipo_type: int, ipo_date: int, timeout: int = 30) -> dict:
-        return self._call_with_retry(lambda: self._lib.GetIPOINFOInStr(self._run_id, ipo_type, ipo_date, timeout))
+    def get_ipo_info(self, ipo_type: int, ipo_date: int, timeout: int = 10000) -> dict:
+        return self._call_no_retry(lambda: self._lib.GetIPOINFOInStr(self._run_id, ipo_type, ipo_date, timeout))
 
-    def get_user_block(self, timeout: int = 30) -> dict:
-        return self._call_with_retry(lambda: self._lib.GetUserBlockInStr(self._run_id, timeout))
+    def get_divid_factors(self, code: str, start_time: str, end_time: str, timeout: int = 10000) -> dict:
+        start_str = self._convert_time(start_time)
+        end_str = self._convert_time(end_time)
+        return self._call_no_retry(lambda: self._lib.GetCWDATAInStr(
+            self._run_id, _b(code), _b(start_str), _b(end_str), timeout))
+
+    def get_user_block(self, timeout: int = 10000) -> dict:
+        return self._call_no_retry(lambda: self._lib.GetUserBlockInStr(self._run_id, timeout))
 
     def set_res_to_main(self, data: str, timeout: int = 30000) -> dict:
-        """发送数据到主程序（用于send_user_block等）"""
-        return self._call_with_retry(lambda: self._lib.SetResToMain(self._run_id, 1, _b(data), timeout))
+        return self._call_no_retry(lambda: self._lib.SetResToMain(self._run_id, self._run_mode, _b(data), timeout))
 
-    def user_block_control(self, op_type: int, block_code: str, block_name: str = "", timeout: int = 30) -> dict:
-        """自定义板块操作 - UserBlockControl
-        op_type: 1=创建, 2=删除, 3=重命名, 4=清空
-        """
-        return self._call_with_retry(lambda: self._lib.UserBlockControl(self._run_id, op_type, _b(block_code), _b(block_name), timeout))
+    def user_block_control(self, op_type: int, block_code: str, block_name: str = "", timeout: int = 10000) -> dict:
+        return self._call_no_retry(lambda: self._lib.UserBlockControl(self._run_id, op_type, _b(block_code), _b(block_name), timeout))
 
-    def create_sector(self, block_code: str, block_name: str, timeout: int = 30) -> dict:
+    def create_sector(self, block_code: str, block_name: str, timeout: int = 10000) -> dict:
         return self.user_block_control(1, block_code, block_name, timeout)
 
-    def delete_sector(self, block_code: str, timeout: int = 30) -> dict:
-        return self.user_block_control(2, block_code, "", timeout)
+    def delete_sector(self, block_code: str, timeout: int = 10000) -> dict:
+        return self.user_block_control(2, block_code, "none", timeout)
 
-    def rename_sector(self, block_code: str, new_name: str, timeout: int = 30) -> dict:
+    def rename_sector(self, block_code: str, new_name: str, timeout: int = 10000) -> dict:
         return self.user_block_control(3, block_code, new_name, timeout)
 
-    def clear_sector(self, block_code: str, timeout: int = 30) -> dict:
-        return self.user_block_control(4, block_code, "", timeout)
+    def clear_sector(self, block_code: str, timeout: int = 10000) -> dict:
+        return self.user_block_control(4, block_code, "CLEAR", timeout)
 
     def health_check(self) -> bool:
         try:

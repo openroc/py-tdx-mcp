@@ -1,6 +1,9 @@
 """TQ Worker 子进程"""
+import logging
 import multiprocessing as mp
 import queue
+import sys
+import time
 from dataclasses import dataclass
 from typing import Any
 
@@ -33,17 +36,46 @@ class TqWorker(mp.Process):
         self.task_count = 0
 
     def run(self):
+        logger = logging.getLogger("tdx")
+        if not logger.handlers:
+            h = logging.StreamHandler(sys.stderr)
+            h.setFormatter(logging.Formatter("%(asctime)s [%(levelname)s] [W-%(process)d] %(message)s", datefmt="%H:%M:%S"))
+            logger.addHandler(h)
+            logger.setLevel(logging.INFO)
+
         self.tq = TqWrapper(self.dll_path)
         try:
             init_result = self.tq.initialize()
             if init_result.get("ErrorId") != "0":
+                logger.error("Worker-%d initialize failed: %s", self.worker_id, init_result.get("Error"))
                 self.result_queue.put(Result(
                     id=-1, success=False, error=f"初始化失败: {init_result.get('Error')}"
                 ))
                 return
+            logger.info("Worker-%d initialize success (run_id=%s)", self.worker_id, init_result.get("run_id"))
         except Exception as e:
+            logger.error("Worker-%d DLL load failed: %s", self.worker_id, e)
             self.result_queue.put(Result(id=-1, success=False, error=f"DLL加载失败: {e}"))
             return
+
+        # 预热 + 重试：与 Node health check 对齐，多次 InitConnect 直到数据可用
+        for attempt in range(5):
+            try:
+                r = self.tq.get_market_data("000001.SH", "", "", "1d", count=1)
+                ok = r.get("ErrorId") == "0"
+                # 额外预热交易日历（Node health check 也调用 getTradingCalendar）
+                if ok:
+                    self.tq.get_trading_calendar("SH", "", "", count=1)
+                if ok:
+                    logger.info("Worker-%d warmup OK on attempt %d", self.worker_id, attempt)
+                    break
+                logger.warning("Worker-%d warmup attempt %d failed: %s", self.worker_id, attempt, r)
+            except Exception as e:
+                logger.warning("Worker-%d warmup attempt %d exception: %s", self.worker_id, attempt, e)
+            self.tq.reinitialize()
+            time.sleep(1)
+        else:
+            logger.error("Worker-%d warmup failed after 5 attempts", self.worker_id)
 
         while True:
             try:
@@ -71,4 +103,4 @@ class TqWorker(mp.Process):
         if not hasattr(self.tq, method):
             return {"ErrorId": "-1", "Error": f"Unknown method: {method}"}
         func = getattr(self.tq, method)
-        return func(*args, **kwargs)
+        return func(*args)
