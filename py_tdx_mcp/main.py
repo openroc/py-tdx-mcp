@@ -1,0 +1,368 @@
+"""主入口，aiohttp HTTP 服务器"""
+import asyncio
+import json
+from aiohttp import web
+
+from .config import Config
+from .log import setup_logging
+from .pool import PoolManager
+from .tools import get_tools
+
+
+def _convert_stocks_to_str(stocks: list) -> str:
+    """将股票代码列表转换为 'market#code|market#code' 格式"""
+    suffix_map = {'SZ': '0', 'SH': '1', 'BJ': '2'}
+    result = []
+    for code in stocks:
+        if '.' in code:
+            code_part, suffix = code.rsplit('.', 1)
+            market_num = suffix_map.get(suffix.upper(), suffix.upper())
+            result.append(f"{market_num}#{code_part}")
+    return "|".join(result)
+
+
+async def handle_mcp(request):
+    config: Config = request.app["config"]
+    pool: PoolManager = request.app["pool"]
+    logger = request.app["logger"]
+
+    # 认证检查
+    if config.auth_token:
+        auth_header = request.headers.get("Authorization", "")
+        expected = f"Bearer {config.auth_token}"
+        if auth_header != expected:
+            return web.json_response({"error": "Unauthorized"}, status=401)
+
+    try:
+        body = await request.json()
+    except:
+        return web.json_response({"error": "Invalid JSON"}, status=400)
+
+    method = body.get("method")
+    msg_id = body.get("id")
+    params = body.get("params", {})
+
+    # MCP 初始化
+    if method == "initialize":
+        return web.json_response({
+            "jsonrpc": "2.0",
+            "id": msg_id,
+            "result": {
+                "protocolVersion": "2024-11-05",
+                "capabilities": {"tools": {}},
+                "serverInfo": {"name": "tdx-mcp", "version": "0.1.0"}
+            }
+        })
+
+    # 工具列表
+    if method == "tools/list":
+        return web.json_response({
+            "jsonrpc": "2.0",
+            "id": msg_id,
+            "result": {"tools": get_tools()}
+        })
+
+    # 工具调用 - 需要映射工具名到 TqWrapper 方法
+    if method == "tools/call":
+        tool_name = params.get("name")
+        arguments = params.get("arguments", {})
+
+        try:
+            result = await route_tool_call(pool, tool_name, arguments)
+        except Exception as e:
+            logger.error(f"Tool call error: {e}")
+            result = {"ErrorId": "-1", "Error": str(e)}
+
+        content = [{"type": "text", "text": json.dumps(result)}]
+        return web.json_response({
+            "jsonrpc": "2.0",
+            "id": msg_id,
+            "result": {"content": content}
+        })
+
+    return web.json_response({
+        "jsonrpc": "2.0",
+        "id": msg_id,
+        "error": {"code": -32601, "message": "Method not found"}
+    })
+
+
+async def route_tool_call(pool: PoolManager, name: str, args: dict) -> dict:
+    """将 MCP 工具调用路由到 TQ 方法"""
+    # get_market_data
+    if name == "get_market_data":
+        stock_list = args.get("stockList", [])
+        period = args.get("period", "1d")
+        start_time = args.get("startTime", "")
+        end_time = args.get("endTime", "")
+        count = args.get("count", -1)
+        dividend_type = args.get("dividendType", "none")
+        fill_data = args.get("fillData", False)
+
+        # dividend_type: none=10, front=1, back=2 (as per tqcenter.py)
+        dt_map = {"none": 10, "front": 1, "back": 2}
+        dt = dt_map.get(dividend_type, 0)
+
+        results = []
+        for code in stock_list:
+            r = await pool.submit("get_market_data", code, start_time, end_time, period, dt, count)
+            results.append(r)
+        return {"ErrorId": "0", "Data": results}
+
+    # get_market_snapshot
+    if name == "get_market_snapshot":
+        return await pool.submit("get_market_snapshot", args.get("stockCode", ""), args.get("fieldList", []))
+
+    # get_market_updown_count - 通过 get_trading_dates 实现
+    if name == "get_market_updown_count":
+        return await pool.submit("get_trading_calendar", "SH", "", "")
+
+    # get_stock_list
+    if name == "get_stock_list":
+        return await pool.submit("get_stock_list", args.get("market", ""), args.get("list_type", 0))
+
+    # get_trading_calendar
+    if name == "get_trading_calendar":
+        return await pool.submit("get_trading_calendar",
+                                  args.get("market", ""),
+                                  args.get("startTime", ""),
+                                  args.get("endTime", ""))
+
+    # get_trading_dates
+    if name == "get_trading_dates":
+        return await pool.submit("get_trading_calendar",
+                                  args.get("market", ""),
+                                  args.get("startTime", ""),
+                                  args.get("endTime", ""))
+
+    # get_divid_factors
+    if name == "get_divid_factors":
+        return await pool.submit("get_trading_calendar",
+                                  args.get("stockCode", ""),
+                                  args.get("startTime", ""),
+                                  args.get("endTime", ""))
+
+    # price_df
+    if name == "price_df":
+        results = []
+        for code in args.get("stockList", []):
+            r = await pool.submit("get_market_data", code,
+                                  args.get("startTime", ""),
+                                  args.get("endTime", ""),
+                                  args.get("period", "1d"))
+            results.append(r)
+        return {"ErrorId": "0", "Data": results}
+
+    # get_sector_list
+    if name == "get_sector_list":
+        return await pool.submit("get_sector_list")
+
+    # get_stock_list_in_sector
+    if name == "get_stock_list_in_sector":
+        return await pool.submit("get_stock_list_in_sector", args.get("blockCode", ""))
+
+    # get_stock_info
+    if name == "get_stock_info":
+        return await pool.submit("get_stock_info", args.get("stockCode", ""))
+
+    # get_financial_data - type 1
+    if name == "get_financial_data":
+        # 需要传 run_id，但 wrapper 无法获取，所以需要特殊处理
+        # 这里只返回错误，让客户端知道需要通过其他方式
+        return await pool.submit("get_financial_data",
+                                args.get("stockList", []),
+                                args.get("fieldList", []),
+                                args.get("startTime", ""),
+                                args.get("endTime", ""),
+                                args.get("reportType", "report_time"))
+
+    # get_financial_data_by_date - type 2
+    if name == "get_financial_data_by_date":
+        return await pool.submit("get_financial_data_by_date",
+                                args.get("stockList", []),
+                                args.get("fieldList", []),
+                                args.get("year", 0),
+                                args.get("mmdd", 0))
+
+    # get_gpjy_value - type 3
+    if name == "get_gpjy_value":
+        return await pool.submit("get_gpjy_value",
+                                args.get("stockList", []),
+                                args.get("fieldList", []),
+                                args.get("startTime", ""),
+                                args.get("endTime", ""))
+
+    # get_gpjy_value_by_date - type 4
+    if name == "get_gpjy_value_by_date":
+        return await pool.submit("get_gpjy_value_by_date",
+                                args.get("stockList", []),
+                                args.get("fieldList", []),
+                                args.get("year", 0),
+                                args.get("mmdd", 0))
+
+    # get_bkjy_value - type 5
+    if name == "get_bkjy_value":
+        return await pool.submit("get_bkjy_value",
+                                args.get("stockList", []),
+                                args.get("fieldList", []),
+                                args.get("startTime", ""),
+                                args.get("endTime", ""))
+
+    # get_bkjy_value_by_date - type 6
+    if name == "get_bkjy_value_by_date":
+        return await pool.submit("get_bkjy_value_by_date",
+                                args.get("stockList", []),
+                                args.get("fieldList", []),
+                                args.get("year", 0),
+                                args.get("mmdd", 0))
+
+    # get_scjy_value - type 7
+    if name == "get_scjy_value":
+        return await pool.submit("get_scjy_value",
+                                args.get("fieldList", []),
+                                args.get("startTime", ""),
+                                args.get("endTime", ""))
+
+    # get_scjy_value_by_date - type 8
+    if name == "get_scjy_value_by_date":
+        return await pool.submit("get_scjy_value_by_date",
+                                args.get("fieldList", []),
+                                args.get("year", 0),
+                                args.get("mmdd", 0))
+
+    # get_gp_one_data - type 9
+    if name == "get_gp_one_data":
+        return await pool.submit("get_gp_one_data",
+                                args.get("stockList", []),
+                                args.get("fieldList", []))
+
+    # get_cb_info
+    if name == "get_cb_info":
+        return await pool.submit("get_cb_info", args.get("stockCode", ""))
+
+    # get_ipo_info
+    if name == "get_ipo_info":
+        return await pool.submit("get_ipo_info",
+                                  args.get("ipoType", 0),
+                                  args.get("ipoDate", 0))
+
+    # get_more_info
+    if name == "get_more_info":
+        return await pool.submit("get_more_info", args.get("stockCode", ""))
+
+    # send_user_block - uses SetResToMain with format: XG,block_code||stocks_str||show
+    if name == "send_user_block":
+        stocks = args.get("stocks", [])
+        block_code = args.get("blockCode", "")
+        show = args.get("show", False)
+        # Convert stocks to market#code format
+        stocks_str = _convert_stocks_to_str(stocks)
+        data = f"XG,{block_code}||{stocks_str}||{'1' if show else '0'}"
+        return await pool.submit("set_res_to_main", data)
+
+    # send_message
+    if name == "send_message":
+        return await pool.submit("send_message", args.get("message", ""))
+
+    # create_sector - UserBlockControl op_type=1
+    if name == "create_sector":
+        return await pool.submit("user_block_control",
+                                  1,  # op_type
+                                  args.get("blockCode", ""),
+                                  args.get("blockName", ""))
+
+    # delete_sector - UserBlockControl op_type=2
+    if name == "delete_sector":
+        return await pool.submit("user_block_control", 2, args.get("blockCode", ""), "")
+
+    # rename_sector - UserBlockControl op_type=3
+    if name == "rename_sector":
+        return await pool.submit("user_block_control",
+                                  3,
+                                  args.get("blockCode", ""),
+                                  args.get("blockName", ""))
+
+    # clear_sector - UserBlockControl op_type=4
+    if name == "clear_sector":
+        return await pool.submit("user_block_control", 4, args.get("blockCode", ""), "")
+
+    # get_relation
+    if name == "get_relation":
+        return await pool.submit("get_relation", args.get("stockCode", ""))
+
+    # get_gb_info
+    if name == "get_gb_info":
+        return await pool.submit("get_gb_info", args.get("stockCode", ""))
+
+    # refresh_cache
+    if name == "refresh_cache":
+        return await pool.submit("refresh_cache")
+
+    # refresh_kline
+    if name == "refresh_kline":
+        return await pool.submit("refresh_kline",
+                                  args.get("stockList", []),
+                                  args.get("period", "1d"))
+
+    return {"ErrorId": "-1", "Error": f"Unknown tool: {name}"}
+
+
+async def handle_health(request):
+    pool: PoolManager = request.app["pool"]
+    return web.json_response({
+        "status": "ok" if pool._running else "stopped",
+        "workers": len(pool.workers),
+        "running": pool._running
+    })
+
+
+async def init_app(config: Config, pool: PoolManager, logger):
+    app = web.Application()
+    app["config"] = config
+    app["pool"] = pool
+    app["logger"] = logger
+
+    app.router.add_post("/mcp", handle_mcp)
+    app.router.add_get("/health", handle_health)
+
+    return app
+
+
+async def main():
+    import argparse
+    parser = argparse.ArgumentParser(description="TDX MCP Server")
+    parser.add_argument("--http", action="store_true", help="启用 HTTP 模式")
+    parser.add_argument("--port", type=int, default=3100, help="端口")
+    parser.add_argument("--dll-path", type=str, default="", help="TQ DLL 路径")
+    parser.add_argument("--log-level", default="INFO", choices=["DEBUG", "INFO", "WARN", "ERROR"])
+    args = parser.parse_args()
+
+    logger = setup_logging(args.log_level)
+    config = Config.from_env()
+    config.port = args.port
+    if args.dll_path:
+        config.dll_path = args.dll_path
+
+    logger.info(f"TDX MCP Server 启动 (port={config.port})")
+
+    pool = PoolManager(config)
+
+    # 先启动 HTTP 服务器，再初始化工作进程（后台）
+    app = await init_app(config, pool, logger)
+    runner = web.AppRunner(app)
+    await runner.setup()
+    site = web.TCPSite(runner, config.host, config.port)
+    await site.start()
+    logger.info(f"服务运行在 http://{config.host}:{config.port}")
+
+    # 后台初始化工作进程池，不阻塞服务器
+    asyncio.create_task(pool.start())
+
+    try:
+        await asyncio.Event().wait()
+    finally:
+        await pool.stop()
+
+
+if __name__ == "__main__":
+    asyncio.run(main())
