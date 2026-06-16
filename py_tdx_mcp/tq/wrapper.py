@@ -232,19 +232,22 @@ class TqWrapper:
             payload = json_template.copy()
             payload["code"] = code
             json_str = json.dumps(payload, ensure_ascii=False)
-            r = self._call_no_retry(lambda: self._lib.GetProDataInStr(self._run_id, _b(json_str), timeout))
-            if r.get("ErrorId") == "0" and "Data" in r:
-                results[code] = r["Data"]
-            elif r.get("ErrorId") != "0":
-                if "Errors" not in r:
-                    r = dict(r, Errors={})
-                results[code] = r.get("Data", r)
+            for attempt in range(3):
+                r = self._call_no_retry(lambda: self._lib.GetProDataInStr(self._run_id, _b(json_str), timeout))
+                if r.get("ErrorId") == "0":
+                    break
+            val = r.get("Value", r.get("Data"))
+            if val is not None:
+                results[code] = val
         return results
 
     def get_financial_data(self, stock_list: list, field_list: list, start_time: str, end_time: str,
                            report_type: str = "report_time", timeout: int = 10000) -> dict:
         if not stock_list:
             return {"ErrorId": "-1", "Error": "stock_list is empty"}
+        if not end_time:
+            from datetime import datetime
+            end_time = datetime.now().strftime("%Y%m%d%H%M%S")
         start_str = self._convert_time(start_time)
         end_str = self._convert_time(end_time)
         tmpl = {"id": self._run_id, "type": "1", "code": "",
@@ -252,7 +255,7 @@ class TqWrapper:
         results = self._prodata_multi(tmpl, stock_list, timeout)
         return {"ErrorId": "0", "Data": results}
 
-    def get_financial_data_by_date(self, stock_list: list, field_list: list, year: int, mmdd: int, timeout: int = 30) -> dict:
+    def get_financial_data_by_date(self, stock_list: list, field_list: list, year: int, mmdd: int, timeout: int = 10000) -> dict:
         if not stock_list:
             return {"ErrorId": "-1", "Error": "stock_list is empty"}
         tmpl = {"id": self._run_id, "type": "2", "code": "",
@@ -260,7 +263,7 @@ class TqWrapper:
         results = self._prodata_multi(tmpl, stock_list, timeout)
         return {"ErrorId": "0", "Data": results}
 
-    def get_gpjy_value(self, stock_list: list, field_list: list, start_time: str, end_time: str, timeout: int = 30) -> dict:
+    def get_gpjy_value(self, stock_list: list, field_list: list, start_time: str, end_time: str, timeout: int = 10000) -> dict:
         if not stock_list:
             return {"ErrorId": "-1", "Error": "stock_list is empty"}
         start_str = self._convert_time(start_time)
@@ -270,7 +273,7 @@ class TqWrapper:
         results = self._prodata_multi(tmpl, stock_list, timeout)
         return {"ErrorId": "0", "Data": results}
 
-    def get_gpjy_value_by_date(self, stock_list: list, field_list: list, date: str, timeout: int = 30) -> dict:
+    def get_gpjy_value_by_date(self, stock_list: list, field_list: list, date: str, timeout: int = 10000) -> dict:
         if not stock_list:
             return {"ErrorId": "-1", "Error": "stock_list is empty"}
         tmpl = {"id": self._run_id, "type": "3", "code": "",
@@ -278,7 +281,7 @@ class TqWrapper:
         results = self._prodata_multi(tmpl, stock_list, timeout)
         return {"ErrorId": "0", "Data": results}
 
-    def get_bkjy_value(self, stock_list: list, field_list: list, start_time: str, end_time: str, timeout: int = 30) -> dict:
+    def get_bkjy_value(self, stock_list: list, field_list: list, start_time: str, end_time: str, timeout: int = 10000) -> dict:
         if not stock_list:
             return {"ErrorId": "-1", "Error": "stock_list is empty"}
         start_str = self._convert_time(start_time)
@@ -288,7 +291,7 @@ class TqWrapper:
         results = self._prodata_multi(tmpl, stock_list, timeout)
         return {"ErrorId": "0", "Data": results}
 
-    def get_bkjy_value_by_date(self, stock_list: list, field_list: list, date: str, timeout: int = 30) -> dict:
+    def get_bkjy_value_by_date(self, stock_list: list, field_list: list, date: str, timeout: int = 10000) -> dict:
         if not stock_list:
             return {"ErrorId": "-1", "Error": "stock_list is empty"}
         tmpl = {"id": self._run_id, "type": "5", "code": "",
@@ -296,7 +299,7 @@ class TqWrapper:
         results = self._prodata_multi(tmpl, stock_list, timeout)
         return {"ErrorId": "0", "Data": results}
 
-    def get_scjy_value(self, field_list: list, start_time: str, end_time: str, timeout: int = 30) -> dict:
+    def get_scjy_value(self, field_list: list, start_time: str, end_time: str, timeout: int = 10000) -> dict:
         start_str = self._convert_time(start_time)
         end_str = self._convert_time(end_time)
         payload = {
@@ -306,7 +309,7 @@ class TqWrapper:
         json_str = json.dumps(payload, ensure_ascii=False)
         return self._call_no_retry(lambda: self._lib.GetProDataInStr(self._run_id, _b(json_str), timeout))
 
-    def get_scjy_value_by_date(self, field_list: list, year: int, mmdd: int, timeout: int = 30) -> dict:
+    def get_scjy_value_by_date(self, field_list: list, year: int, mmdd: int, timeout: int = 10000) -> dict:
         payload = {
             "id": self._run_id, "type": "8", "code": "999999.SH",
             "table_list": field_list, "year": year, "mmdd": mmdd
@@ -314,7 +317,7 @@ class TqWrapper:
         json_str = json.dumps(payload, ensure_ascii=False)
         return self._call_no_retry(lambda: self._lib.GetProDataInStr(self._run_id, _b(json_str), timeout))
 
-    def get_gp_one_data(self, stock_list: list, field_list: list, timeout: int = 30) -> dict:
+    def get_gp_one_data(self, stock_list: list, field_list: list, timeout: int = 10000) -> dict:
         if not stock_list:
             return {"ErrorId": "-1", "Error": "stock_list is empty"}
         tmpl = {"id": self._run_id, "type": "9", "code": "", "table_list": field_list}

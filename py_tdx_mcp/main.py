@@ -21,6 +21,22 @@ def _convert_stocks_to_str(stocks: list) -> str:
     return "|".join(result)
 
 
+def _normalize_response(name: str, result: dict) -> dict:
+    """Normalize response to match Node server's toUnified + per-tool format."""
+    if not isinstance(result, dict):
+        return {"ErrorId": "0", "Data": result}
+    if "ErrorId" not in result or not isinstance(result.get("ErrorId"), str) or not result["ErrorId"]:
+        return {"ErrorId": "0", "Data": result}
+
+    if name in ("get_stock_list", "get_stock_list_in_sector", "get_sector_list"):
+        return {"ErrorId": "0", "Data": result.get("Value", result.get("Data", []))}
+
+    if name in ("get_trading_calendar", "get_trading_dates"):
+        return {"ErrorId": "0", "Data": result.get("Date", [])}
+
+    return result
+
+
 async def handle_mcp(request):
     config: Config = request.app["config"]
     pool: PoolManager = request.app["pool"]
@@ -103,10 +119,11 @@ async def route_tool_call(pool: PoolManager, name: str, args: dict) -> dict:
         dt_map = {"none": 10, "front": 1, "back": 2}
         dt = dt_map.get(dividend_type, 0)
 
-        results = []
+        results = {}
         for code in stock_list:
             r = await pool.submit("get_market_data", code, start_time, end_time, period, dt, count)
-            results.append(r)
+            if isinstance(r, dict) and r.get("ErrorId") == "0":
+                results[code] = r
         return {"ErrorId": "0", "Data": results}
 
     # get_market_snapshot
@@ -126,7 +143,7 @@ async def route_tool_call(pool: PoolManager, name: str, args: dict) -> dict:
             if isinstance(value, dict):
                 return int(value.get(field, 0))
             return 0
-        result = {}
+        result = {"ErrorId": "0"}
         total_up = 0
         total_down = 0
         for i, label in enumerate(labels):
@@ -136,26 +153,25 @@ async def route_tool_call(pool: PoolManager, name: str, args: dict) -> dict:
             total_up += up
             total_down += down
         result["Total"] = {"upHome": total_up, "downHome": total_down}
-        result["ErrorId"] = "0"
         return result
 
     # get_stock_list
     if name == "get_stock_list":
-        return await pool.submit("get_stock_list", args.get("market", ""), args.get("list_type", 0))
+        return _normalize_response(name, await pool.submit("get_stock_list", args.get("market", ""), args.get("list_type", 0)))
 
     # get_trading_calendar
     if name == "get_trading_calendar":
-        return await pool.submit("get_trading_calendar",
+        return _normalize_response(name, await pool.submit("get_trading_calendar",
                                   args.get("market", ""),
                                   args.get("startTime", ""),
-                                  args.get("endTime", ""))
+                                  args.get("endTime", "")))
 
     # get_trading_dates
     if name == "get_trading_dates":
-        return await pool.submit("get_trading_calendar",
+        return _normalize_response(name, await pool.submit("get_trading_calendar",
                                   args.get("market", ""),
                                   args.get("startTime", ""),
-                                  args.get("endTime", ""))
+                                  args.get("endTime", "")))
 
     # get_divid_factors
     if name == "get_divid_factors":
@@ -166,14 +182,16 @@ async def route_tool_call(pool: PoolManager, name: str, args: dict) -> dict:
 
     # price_df
     if name == "price_df":
-        results = []
-        for code in args.get("stockList", []):
+        stock_list = args.get("stockList", [])
+        results = {}
+        for code in stock_list:
             r = await pool.submit("get_market_data", code,
                                   args.get("startTime", ""),
                                   args.get("endTime", ""),
                                   args.get("period", "1d"))
-            results.append(r)
-        return {"ErrorId": "0", "Data": results}
+            if isinstance(r, dict) and r.get("ErrorId") == "0":
+                results[code] = r
+        return {"ErrorId": "0", "Data": {"dates": [], "data": results}}
 
     # get_sector_list
     if name == "get_sector_list":
@@ -181,10 +199,10 @@ async def route_tool_call(pool: PoolManager, name: str, args: dict) -> dict:
 
     # get_stock_list_in_sector
     if name == "get_stock_list_in_sector":
-        return await pool.submit("get_stock_list_in_sector",
+        return _normalize_response(name, await pool.submit("get_stock_list_in_sector",
                                   args.get("blockCode", ""),
                                   args.get("blockType", 0),
-                                  args.get("listType", 0))
+                                  args.get("listType", 0)))
 
     # get_stock_info
     if name == "get_stock_info":
@@ -218,7 +236,7 @@ async def route_tool_call(pool: PoolManager, name: str, args: dict) -> dict:
     # get_gpjy_value_by_date - type 3 + date field
     if name == "get_gpjy_value_by_date":
         y, md = args.get("year", 0), args.get("mmdd", 0)
-        date_str = f"{y}{md:02d}" if md else f"{y}0101"
+        date_str = f"{y}{md:02d}" if (y or md) else ""
         return await pool.submit("get_gpjy_value_by_date",
                                 args.get("stockList", []),
                                 args.get("fieldList", []),
@@ -235,7 +253,7 @@ async def route_tool_call(pool: PoolManager, name: str, args: dict) -> dict:
     # get_bkjy_value_by_date - type 5 + date field
     if name == "get_bkjy_value_by_date":
         y, md = args.get("year", 0), args.get("mmdd", 0)
-        date_str = f"{y}{md:02d}" if md else f"{y}0101"
+        date_str = f"{y}{md:02d}" if (y or md) else ""
         return await pool.submit("get_bkjy_value_by_date",
                                 args.get("stockList", []),
                                 args.get("fieldList", []),
