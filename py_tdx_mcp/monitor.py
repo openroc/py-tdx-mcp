@@ -8,8 +8,6 @@ from pathlib import Path
 
 
 CHECK_INTERVAL = 5          # 检查间隔（秒）
-REINIT_RETRIES = 30         # 池重试次数
-REINIT_RETRY_DELAY = 1      # 重试间隔（秒）
 POST_START_WAIT = 3         # 启动 tdxw 后等待（秒）
 START_COOLDOWN = 15         # 启动冷却（秒）
 
@@ -153,19 +151,7 @@ class TdxMonitor:
                         self.logger.warning("TdxW.exe 异常退出，准备重启")
                     await self._start_tdxw()
                     await asyncio.sleep(POST_START_WAIT)
-                    for attempt in range(REINIT_RETRIES):
-                        try:
-                            await self.pool.reinitialize()
-                            self.logger.info("TQ 工作池重新初始化成功")
-                            break
-                        except Exception as e:
-                            self.logger.warning(
-                                "TQ 池重试 %d/%d 失败: %s",
-                                attempt + 1, REINIT_RETRIES, e,
-                            )
-                            await asyncio.sleep(REINIT_RETRY_DELAY)
-                    else:
-                        self.logger.error("TQ 工作池重新初始化失败，已达最大重试次数")
+                    await self.pool.reinitialize()
                     self._last_was_running = False
             except asyncio.CancelledError:
                 break
