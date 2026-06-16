@@ -1,5 +1,6 @@
 """进程池管理"""
 import asyncio
+import logging
 import multiprocessing as mp
 import queue
 from dataclasses import dataclass
@@ -28,6 +29,7 @@ class WorkerInfo:
 class PoolManager:
     def __init__(self, config: Config):
         self.config = config
+        self.logger = logging.getLogger("tdx")
         self.workers: dict[int, WorkerInfo] = {}
         self.task_queue: mp.Queue = mp.Queue()
         self.result_queue: mp.Queue = mp.Queue()
@@ -35,6 +37,7 @@ class PoolManager:
         self._next_task_id = 0
         self._pending: dict[int, asyncio.Future] = {}
         self._running = False
+        self._reinitializing = False
 
     async def start(self):
         self._running = True
@@ -55,6 +58,34 @@ class PoolManager:
             except:
                 pass
         self.workers.clear()
+        # 清空所有 pending 任务
+        for tid, f in list(self._pending.items()):
+            if not f.done():
+                f.set_exception(Exception("Pool stopped"))
+        self._pending.clear()
+
+    async def reinitialize(self):
+        """重启所有工作进程（tdxw.exe 重启后调用）"""
+        if self._reinitializing:
+            return
+        self._reinitializing = True
+        self.logger.info("正在重新初始化 TQ 工作池...")
+        await self.stop()
+        # 等待进程完全退出
+        await asyncio.sleep(1)
+        # 重置队列（可能有残留）
+        self._drain_queue(self.task_queue)
+        self._drain_queue(self.result_queue)
+        await self.start()
+        self._reinitializing = False
+        self.logger.info("TQ 工作池重新初始化完成")
+
+    def _drain_queue(self, q: mp.Queue):
+        try:
+            while True:
+                q.get_nowait()
+        except:
+            pass
 
     async def _add_worker(self) -> int | None:
         if len(self.workers) >= self.config.max_workers:
@@ -77,6 +108,8 @@ class PoolManager:
     async def submit(self, method: str, *args, _timeout: int = 30, **kwargs) -> dict:
         if not self._running:
             return {"ErrorId": "-1", "Error": "Pool not running"}
+        if self._reinitializing:
+            return {"ErrorId": "-1", "Error": "Pool reinitializing, try again later"}
 
         task_id = self._next_task_id
         self._next_task_id += 1

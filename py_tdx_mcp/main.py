@@ -5,6 +5,7 @@ from aiohttp import web
 
 from .config import Config
 from .log import setup_logging
+from .monitor import TdxMonitor
 from .pool import PoolManager
 from .tools import get_tools
 
@@ -407,9 +408,18 @@ async def main():
     # 后台初始化工作进程池，不阻塞服务器
     asyncio.create_task(pool.start())
 
+    # 监控 tdxw.exe（仅在路径存在时启用）
+    monitor = None
+    if config.tdxw_path:
+        monitor = TdxMonitor(config.tdxw_path, pool)
+        await monitor.start()
+        logger.info("tdxw.exe 监控已启用: %s", config.tdxw_path)
+
     try:
         await asyncio.Event().wait()
     finally:
+        if monitor:
+            await monitor.stop()
         await pool.stop()
 
 

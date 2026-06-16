@@ -1,6 +1,7 @@
 """配置管理"""
 import os
 from dataclasses import dataclass, field
+from pathlib import Path
 
 @dataclass
 class Config:
@@ -10,6 +11,11 @@ class Config:
     max_workers: int = 8
     dll_path: str = ""
     auth_token: str | None = None
+    tdxw_path: str = ""
+
+    def __post_init__(self):
+        if not self.tdxw_path and self.dll_path:
+            self.tdxw_path = str(Path(self.dll_path).parent.parent / "TdxW.exe")
 
     @classmethod
     def from_env(cls) -> "Config":
