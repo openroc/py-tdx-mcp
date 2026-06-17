@@ -1,4 +1,6 @@
 """主入口，aiohttp HTTP 服务器"""
+import ssl_patch  # noqa: E402 修复 Windows 证书存储损坏问题
+
 import asyncio
 import json
 import logging
