@@ -1,6 +1,7 @@
 """主入口，aiohttp HTTP 服务器"""
 import asyncio
 import json
+import logging
 from aiohttp import web
 
 from .config import Config
@@ -8,6 +9,44 @@ from .log import setup_logging
 from .monitor import TdxMonitor
 from .pool import PoolManager
 from .tools import get_tools
+
+
+class HealthCheckLoop:
+    def __init__(self, pool: PoolManager, interval: float = 30.0):
+        self.pool = pool
+        self.interval = interval
+        self._running = False
+        self._task: asyncio.Task | None = None
+
+    async def start(self):
+        self._running = True
+        self._task = asyncio.create_task(self._run())
+
+    async def stop(self):
+        self._running = False
+        if self._task:
+            self._task.cancel()
+            try:
+                await self._task
+            except asyncio.CancelledError:
+                pass
+
+    async def _run(self):
+        while self._running:
+            await asyncio.sleep(self.interval)
+            try:
+                result = await self.pool.submit("get_trading_calendar", "SH", "", "", 5)
+                if result.get("ErrorId") != "0":
+                    logging.getLogger("tdx").warning("Health check failed (ErrorId=%s), reinitializing pool", result.get("ErrorId"))
+                    await self.pool.reinitialize()
+                elif not result.get("Date"):
+                    logging.getLogger("tdx").warning("Health check returned empty Date, reinitializing pool")
+                    await self.pool.reinitialize()
+                else:
+                    logging.getLogger("tdx").debug("Health check OK")
+            except Exception as e:
+                logging.getLogger("tdx").warning("Health check exception: %s, reinitializing pool", e)
+                await self.pool.reinitialize()
 
 
 def _convert_stocks_to_str(stocks: list) -> str:
@@ -415,11 +454,17 @@ async def main():
         await monitor.start()
         logger.info("tdxw.exe 监控已启用: %s", config.tdxw_path)
 
+    # Keep-alive 健康检查（每 30s 调用 get_trading_calendar 验证 TQ 连接）
+    health_check = HealthCheckLoop(pool, interval=30.0)
+    await health_check.start()
+    logger.info("Keep-alive 健康检查已启用（间隔 30s）")
+
     try:
         await asyncio.Event().wait()
     finally:
         if monitor:
             await monitor.stop()
+        await health_check.stop()
         await pool.stop()
 
 
