@@ -7,3 +7,5 @@ __pycache__/
 .vscode/
 
 logs/
+
+py_tdx_mcp.egg-info/
