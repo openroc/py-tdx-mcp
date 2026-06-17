@@ -179,7 +179,12 @@ async def route_tool_call(pool: PoolManager, name: str, args: dict) -> dict:
 
     # get_market_snapshot
     if name == "get_market_snapshot":
-        return await pool.submit("get_market_snapshot", args.get("stockCode", ""), args.get("fieldList", []))
+        result = await pool.submit("get_market_snapshot", args.get("stockCode", ""), args.get("fieldList", []))
+        if not isinstance(result, dict):
+            return {"ErrorId": "0", "Data": result}
+        if "ErrorId" not in result or not isinstance(result.get("ErrorId"), str) or not result["ErrorId"]:
+            return {"ErrorId": "0", "Data": result}
+        return {"ErrorId": result.get("ErrorId", "0"), "Data": result.get("Value", result)}
 
     # get_market_updown_count - 聚合三大指数涨跌家数
     if name == "get_market_updown_count":
@@ -188,11 +193,13 @@ async def route_tool_call(pool: PoolManager, name: str, args: dict) -> dict:
         snaps = []
         for code in indices:
             r = await pool.submit("get_market_snapshot", code, [])
-            snaps.append(r if isinstance(r, dict) else {})
+            snaps.append(r.get("Data", {}) if isinstance(r, dict) and r.get("ErrorId") == "0" else {})
         def to_val(snap: dict, field: str) -> int:
             value = snap.get("Value", snap)
             if isinstance(value, dict):
                 return int(value.get(field, 0))
+            if isinstance(snap, dict):
+                return int(snap.get(field, 0))
             return 0
         result = {"ErrorId": "0"}
         total_up = 0
