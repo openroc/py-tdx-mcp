@@ -14,3 +14,6 @@ tdx-mcp = "py_tdx_mcp.main:main"
 [build-system]
 requires = ["setuptools>=61.0"]
 build-backend = "setuptools.build_meta"
+
+[tool.setuptools]
+packages = ["py_tdx_mcp", "py_tdx_mcp.tq"]
