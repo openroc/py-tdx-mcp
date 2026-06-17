@@ -34,7 +34,10 @@ class HealthCheckLoop:
 
     async def _run(self):
         while self._running:
-            await asyncio.sleep(self.interval)
+            try:
+                await asyncio.sleep(self.interval)
+            except asyncio.CancelledError:
+                return
             try:
                 if self.pool._monitor_restart_pending:
                     logging.getLogger("tdx").debug("Health check skipped: monitor restart in progress")
@@ -48,6 +51,8 @@ class HealthCheckLoop:
                     await self.pool.reinitialize()
                 else:
                     logging.getLogger("tdx").debug("Health check OK")
+            except asyncio.CancelledError:
+                return
             except Exception as e:
                 logging.getLogger("tdx").warning("Health check exception: %s, reinitializing pool", e)
                 await self.pool.reinitialize()

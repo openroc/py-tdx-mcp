@@ -42,8 +42,11 @@ class PoolManager:
         self._monitor_restart_pending = False
 
     async def start(self):
+        if self._running:
+            return
         self._running = True
-        self._result_loop_task = asyncio.create_task(self._result_loop())
+        if self._result_loop_task is None or self._result_loop_task.done():
+            self._result_loop_task = asyncio.create_task(self._result_loop())
         for _ in range(self.config.min_workers):
             await self._add_worker()
 
@@ -52,9 +55,11 @@ class PoolManager:
         if self._result_loop_task and not self._result_loop_task.done():
             self._result_loop_task.cancel()
             try:
-                await self._result_loop_task
+                await asyncio.wait_for(self._result_loop_task, timeout=5.0)
             except asyncio.CancelledError:
                 pass
+            except asyncio.TimeoutError:
+                self.logger.warning("_result_loop_task did not exit within 5s")
             self._result_loop_task = None
         for info in self.workers.values():
             try:
@@ -146,7 +151,6 @@ class PoolManager:
             result = await asyncio.wait_for(future, timeout=_timeout)
             return result if isinstance(result, dict) else {"ErrorId": "0", "Data": result}
         except asyncio.TimeoutError:
-            self._pending.pop(task_id, None)
             return {"ErrorId": "-2", "Error": f"Task {method} timeout"}
         finally:
             self._pending.pop(task_id, None)

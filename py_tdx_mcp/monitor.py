@@ -93,7 +93,6 @@ class TdxMonitor:
         if now - self._last_start_attempt < START_COOLDOWN:
             self.logger.info("启动冷却中，跳过")
             return False
-        self._last_start_attempt = now
 
         if not os.path.isfile(self.tdxw_path):
             self.logger.error("TdxW.exe 不存在: %s", self.tdxw_path)
@@ -101,6 +100,7 @@ class TdxMonitor:
 
         self.logger.info("========== 开始启动 TdxW.exe ==========")
 
+        started = False
         # 方案0：快捷方式优先（自动登录）
         self._ensure_shortcut()
         if os.path.isfile(self.shortcut_path):
@@ -114,28 +114,34 @@ class TdxMonitor:
                 await asyncio.sleep(POST_START_WAIT)
                 if self._is_running():
                     self.logger.info("TdxW.exe 已启动（快捷方式）")
-                    return True
-                self.logger.warning("快捷方式启动失败，尝试备选方案")
+                    started = True
+                else:
+                    self.logger.warning("快捷方式启动失败，尝试备选方案")
             except Exception as e:
                 self.logger.warning("快捷方式启动异常: %s", e)
 
         # 方案1：直接启动 exe
-        self.logger.info("方案1: 直接启动 TdxW.exe: %s", self.tdxw_path)
-        try:
-            subprocess.Popen(
-                ["cmd", "/c", "start", "", self.tdxw_path],
-                cwd=self.mock_folder, shell=True, close_fds=True,
-                creationflags=subprocess.CREATE_NO_WINDOW,
-            )
-            await asyncio.sleep(POST_START_WAIT)
-            if self._is_running():
-                self.logger.info("TdxW.exe 已启动（直接启动）")
-                return True
-            self.logger.error("所有启动方案均失败")
-            return False
-        except Exception as e:
-            self.logger.error("TdxW.exe 启动失败: %s", e)
-            return False
+        if not started:
+            self.logger.info("方案1: 直接启动 TdxW.exe: %s", self.tdxw_path)
+            try:
+                subprocess.Popen(
+                    ["cmd", "/c", "start", "", self.tdxw_path],
+                    cwd=self.mock_folder, shell=True, close_fds=True,
+                    creationflags=subprocess.CREATE_NO_WINDOW,
+                )
+                await asyncio.sleep(POST_START_WAIT)
+                if self._is_running():
+                    self.logger.info("TdxW.exe 已启动（直接启动）")
+                    started = True
+                else:
+                    self.logger.error("所有启动方案均失败")
+            except Exception as e:
+                self.logger.error("TdxW.exe 启动失败: %s", e)
+
+        if started:
+            self._last_start_attempt = now
+            return True
+        return False
 
     async def _run(self):
         await asyncio.sleep(POST_START_WAIT)
@@ -150,9 +156,11 @@ class TdxMonitor:
                     if self._last_was_running:
                         self.logger.warning("TdxW.exe 异常退出，准备重启")
                     self.pool._monitor_restart_pending = True
-                    await self._start_tdxw()
-                    await asyncio.sleep(POST_START_WAIT)
-                    self.pool._monitor_restart_pending = False
+                    try:
+                        await self._start_tdxw()
+                        await asyncio.sleep(POST_START_WAIT)
+                    finally:
+                        self.pool._monitor_restart_pending = False
                     await self.pool.reinitialize()
                     self._last_was_running = False
             except asyncio.CancelledError:

@@ -232,13 +232,15 @@ class TqWrapper:
             payload = json_template.copy()
             payload["code"] = code
             json_str = json.dumps(payload, ensure_ascii=False)
+            r = None
             for attempt in range(3):
-                r = self._call_no_retry(lambda: self._lib.GetProDataInStr(self._run_id, _b(json_str), timeout))
+                r = self._call_no_retry(lambda j=json_str: self._lib.GetProDataInStr(self._run_id, _b(j), timeout))
                 if r.get("ErrorId") == "0":
                     break
-            val = r.get("Value", r.get("Data"))
-            if val is not None:
-                results[code] = val
+            if r is not None:
+                val = r.get("Value", r.get("Data"))
+                if val is not None:
+                    results[code] = val
         return results
 
     def get_financial_data(self, stock_list: list, field_list: list, start_time: str, end_time: str,
