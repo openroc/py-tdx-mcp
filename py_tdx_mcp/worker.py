@@ -103,4 +103,4 @@ class TqWorker(mp.Process):
         if not hasattr(self.tq, method):
             return {"ErrorId": "-1", "Error": f"Unknown method: {method}"}
         func = getattr(self.tq, method)
-        return func(*args)
+        return func(*args, **kwargs)

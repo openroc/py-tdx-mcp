@@ -38,62 +38,68 @@ class PoolManager:
         self._pending: dict[int, asyncio.Future] = {}
         self._running = False
         self._reinitializing = False
+        self._result_loop_task: asyncio.Task | None = None
+        self._monitor_restart_pending = False
 
     async def start(self):
         self._running = True
-        asyncio.create_task(self._result_loop())
+        self._result_loop_task = asyncio.create_task(self._result_loop())
         for _ in range(self.config.min_workers):
             await self._add_worker()
 
     async def stop(self):
         self._running = False
+        if self._result_loop_task and not self._result_loop_task.done():
+            self._result_loop_task.cancel()
+            try:
+                await self._result_loop_task
+            except asyncio.CancelledError:
+                pass
+            self._result_loop_task = None
         for info in self.workers.values():
             try:
                 self.task_queue.put(None)
             except:
                 pass
-        for info in self.workers.values():
-            try:
-                info.process.join(timeout=3)
-            except:
-                pass
+        loop = asyncio.get_event_loop()
+        join_tasks = [
+            loop.run_in_executor(None, lambda p=info.process: p.join(timeout=3))
+            for info in self.workers.values()
+        ]
+        if join_tasks:
+            await asyncio.gather(*join_tasks, return_exceptions=True)
         self.workers.clear()
-        # 清空所有 pending 任务
         for tid, f in list(self._pending.items()):
             if not f.done():
                 f.set_exception(Exception("Pool stopped"))
         self._pending.clear()
 
-    async def reinitialize(self, max_retries: int = 30, retry_delay: float = 1.0):
-        """重启所有工作进程，内部重试直到 worker 全部启动（tdxw.exe 重启后调用）
-
-        Args:
-            max_retries: 最大重试次数（默认 30，与 Node MAX_TDX_REINIT_ATTEMPTS 一致）
-            retry_delay: 重试间隔秒数（默认 1s）
-        """
+    async def reinitialize(self, max_retries: int = 5, retry_delay: float = 1.0):
+        """重启所有工作进程，内部重试直到 worker 全部启动（tdxw.exe 重启后调用）"""
         if self._reinitializing:
             return
         self._reinitializing = True
-        self.logger.info("正在重新初始化 TQ 工作池...")
-        for attempt in range(max_retries):
-            await self.stop()
-            await asyncio.sleep(0.5)
-            self._drain_queue(self.task_queue)
-            self._drain_queue(self.result_queue)
-            await self.start()
-            await asyncio.sleep(2)  # 等待 worker 完成 InitConnect
-            alive = sum(1 for info in self.workers.values() if info.process.is_alive())
-            if alive >= self.config.min_workers:
-                self.logger.info("TQ 工作池重新初始化成功（重试 %d/%d）", attempt + 1, max_retries)
-                self._reinitializing = False
-                return
-            self.logger.warning(
-                "TQ 池重试 %d/%d: 仅 %d/%d worker 存活",
-                attempt + 1, max_retries, alive, self.config.min_workers,
-            )
-            await asyncio.sleep(retry_delay)
-        self.logger.error("TQ 工作池重新初始化失败，已达最大重试次数")
-        self._reinitializing = False
+        try:
+            self.logger.info("正在重新初始化 TQ 工作池...")
+            for attempt in range(max_retries):
+                await self.stop()
+                await asyncio.sleep(0.5)
+                self._drain_queue(self.task_queue)
+                self._drain_queue(self.result_queue)
+                await self.start()
+                await asyncio.sleep(2)
+                alive = sum(1 for info in self.workers.values() if info.process.is_alive())
+                if alive >= self.config.min_workers:
+                    self.logger.info("TQ 工作池重新初始化成功（重试 %d/%d）", attempt + 1, max_retries)
+                    return
+                self.logger.warning(
+                    "TQ 池重试 %d/%d: 仅 %d/%d worker 存活",
+                    attempt + 1, max_retries, alive, self.config.min_workers,
+                )
+                await asyncio.sleep(retry_delay)
+            self.logger.error("TQ 工作池重新初始化失败，已达最大重试次数")
+        finally:
+            self._reinitializing = False
 
     def _drain_queue(self, q: mp.Queue):
         try:
@@ -133,7 +139,8 @@ class PoolManager:
         self._pending[task_id] = future
 
         task = Task(id=task_id, method=method, args=args, kwargs=kwargs)
-        self.task_queue.put(task)
+        loop = asyncio.get_event_loop()
+        await loop.run_in_executor(None, self.task_queue.put, task)
 
         try:
             result = await asyncio.wait_for(future, timeout=_timeout)

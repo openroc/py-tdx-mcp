@@ -149,8 +149,10 @@ class TdxMonitor:
                     self.logger.warning("TdxW.exe 未运行")
                     if self._last_was_running:
                         self.logger.warning("TdxW.exe 异常退出，准备重启")
+                    self.pool._monitor_restart_pending = True
                     await self._start_tdxw()
                     await asyncio.sleep(POST_START_WAIT)
+                    self.pool._monitor_restart_pending = False
                     await self.pool.reinitialize()
                     self._last_was_running = False
             except asyncio.CancelledError:

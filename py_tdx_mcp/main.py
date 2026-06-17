@@ -30,11 +30,15 @@ class HealthCheckLoop:
                 await self._task
             except asyncio.CancelledError:
                 pass
+            self._task = None
 
     async def _run(self):
         while self._running:
             await asyncio.sleep(self.interval)
             try:
+                if self.pool._monitor_restart_pending:
+                    logging.getLogger("tdx").debug("Health check skipped: monitor restart in progress")
+                    continue
                 result = await self.pool.submit("get_trading_calendar", "SH", "", "", 5)
                 if result.get("ErrorId") != "0":
                     logging.getLogger("tdx").warning("Health check failed (ErrorId=%s), reinitializing pool", result.get("ErrorId"))
