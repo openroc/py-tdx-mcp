@@ -195,13 +195,14 @@ async def route_tool_call(pool: PoolManager, name: str, args: dict) -> dict:
         snaps = []
         for code in indices:
             r = await pool.submit("get_market_snapshot", code, [])
-            snaps.append(r.get("Data", {}) if isinstance(r, dict) and r.get("ErrorId") == "0" else {})
+            # Get Value from raw TQ response: {"ErrorId":"0","Value":{...}}
+            if isinstance(r, dict) and r.get("ErrorId") == "0":
+                snaps.append(r.get("Value", {}))
+            else:
+                snaps.append({})
         def to_val(snap: dict, field: str) -> int:
-            value = snap.get("Value", snap)
-            if isinstance(value, dict):
-                return int(value.get(field, 0))
             if isinstance(snap, dict):
-                return int(snap.get(field, 0))
+                return int(snap.get(field, 0) or 0)
             return 0
         result = {"ErrorId": "0"}
         total_up = 0
