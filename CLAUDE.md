@@ -27,10 +27,17 @@ cd H:/code/node-tdx-mcp && python src/bin/mcp-test-all.py --host localhost --por
 
 **Environment variables:**
 - `TDX_DLL_PATH` — path to `TdxW.exe` (also sets `tdxw_path` automatically)
+- `TDX_TDXW_PATH` — explicit path to `TdxW.exe` (overrides `TDX_DLL_PATH`)
 - `TDX_PORT` — default port(s), comma-separated (default: 3100)
 - `TDX_HOST` — bind host (default: 0.0.0.0)
 - `TDX_MIN_WORKERS` / `TDX_MAX_WORKERS` — worker pool size (default: 2/8)
 - `MCP_AUTH_TOKEN` — optional Bearer token for API auth
+
+**Config file (auto-discovered):**
+- User config: `%USERPROFILE%\.config\TdxMcpServer\config.ini`
+- Project fallback: `<repo>/config.ini`
+- Reads `[tdx] new_tdx_mock_folder` to auto-derive `dll_path` (`new_tdx_mock_folder/PYPlugins/TPythClient.dll`) and `tdxw_path` (`new_tdx_mock_folder/TdxW.exe`)
+- Env vars override ini; `--dll-path` overrides both
 
 ## Architecture
 
@@ -73,3 +80,5 @@ HTTP POST /mcp → handle_mcp() → route_tool_call()
 **`Worker warmup failed after 5 attempts`** — TQ DLL not connecting. Ensure tdxw.exe has been launched at least once to initialize its connection files, or that `TDX_DLL_PATH` points to a working TdxW installation.
 
 **Server starts but all tool calls timeout** — workers failed to initialize; check logs for DLL or initialization errors. Run `get_trading_calendar` via health endpoint to see real error.
+
+**`get_market_updown_count` returns all zeros** — TQ `GetREPORTInStr` returns snapshot data directly without `ErrorId`/`Value` wrapping. The response is `{'ItemNum': '...', 'UpHome': '972', 'DownHome': '1308', ...}` — extract fields directly from the dict, not from nested `Value` or `Data` layers.
