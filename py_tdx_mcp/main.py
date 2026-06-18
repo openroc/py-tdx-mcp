@@ -195,24 +195,15 @@ async def route_tool_call(pool: PoolManager, name: str, args: dict) -> dict:
         snaps = []
         for code in indices:
             r = await pool.submit("get_market_snapshot", code, [])
-            # pool.submit -> route_tool_call -> get_market_snapshot handler
-            # returns {"ErrorId":"0","Data":{"ErrorId":"0","Value":{...}}}
-            # So r["Data"]["Value"] is the inner snapshot dict with UpHome/DownHome
-            snap_data = {}
-            if isinstance(r, dict) and r.get("ErrorId") == "0":
-                inner = r.get("Data", {})
-                snap_data = inner.get("Value", inner) if isinstance(inner, dict) else inner
-            snaps.append(snap_data)
-        def to_val(snap: dict, field: str) -> int:
-            if isinstance(snap, dict):
-                return int(snap.get(field, 0) or 0)
-            return 0
+            # pool.submit returns raw TQ dict directly: {'ItemNum': '4672', 'UpHome': '972', ...}
+            snaps.append(r if isinstance(r, dict) else {})
         result = {"ErrorId": "0"}
         total_up = 0
         total_down = 0
         for i, label in enumerate(labels):
-            up = to_val(snaps[i], "UpHome")
-            down = to_val(snaps[i], "DownHome")
+            snap = snaps[i]
+            up = int(snap.get("UpHome", 0) or 0)
+            down = int(snap.get("DownHome", 0) or 0)
             result[label] = {"upHome": up, "downHome": down}
             total_up += up
             total_down += down
