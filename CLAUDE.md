@@ -1,0 +1,75 @@
+# CLAUDE.md
+
+This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
+
+## Project Overview
+
+Python TDX MCP Server — a Python implementation of the Node.js `node-tdx-mcp` project. Provides Chinese stock market data via the TQ (通达信) DLL, exposed as an MCP (Model Context Protocol) server using JSON-RPC 2.0 over HTTP.
+
+Reference implementation: `H:\code\node-tdx-mcp`
+
+## Commands
+
+```bash
+# Install in editable mode
+pip install -e .
+
+# Run server (requires TDX_DLL_PATH or --dll-path)
+python -m py_tdx_mcp.main --dll-path "C:/path/to/TdxW.exe" --port 3100 3101
+
+# Or via environment
+export TDX_DLL_PATH="C:/path/to/TdxW.exe"
+tdx-mcp --port 3100
+
+# Run acceptance tests (against node-tdx-mcp test suite)
+cd H:/code/node-tdx-mcp && python src/bin/mcp-test-all.py --host localhost --port 3100
+```
+
+**Environment variables:**
+- `TDX_DLL_PATH` — path to `TdxW.exe` (also sets `tdxw_path` automatically)
+- `TDX_PORT` — default port(s), comma-separated (default: 3100)
+- `TDX_HOST` — bind host (default: 0.0.0.0)
+- `TDX_MIN_WORKERS` / `TDX_MAX_WORKERS` — worker pool size (default: 2/8)
+- `MCP_AUTH_TOKEN` — optional Bearer token for API auth
+
+## Architecture
+
+```
+py_tdx_mcp/
+├── main.py        # aiohttp HTTP server, MCP request routing, HealthCheckLoop
+├── pool.py        # PoolManager — asyncio task queue over multiprocessing Queues
+├── worker.py      # TqWorker (mp.Process) — spawns TqWrapper in subprocess
+├── wrapper.py     # TqWrapper — cffi bindings to TdxW DLL
+├── tools.py       # MCP tool definitions (get_tools())
+├── config.py     # Config dataclass, reads from_env()
+├── log.py        # setup_logging()
+├── monitor.py     # TdxMonitor — watches tdxw.exe process
+└── tq/
+    └── wrapper.py # re-exports TqWrapper (package boundary)
+```
+
+**Request flow:**
+```
+HTTP POST /mcp → handle_mcp() → route_tool_call()
+    → PoolManager.submit() → asyncio Future
+    → main process puts Task onto mp.Queue (task_queue)
+    → TqWorker (subprocess) picks up Task, calls TqWrapper method
+    → TqWorker puts Result onto result_queue
+    → PoolManager._result_loop() drains result_queue, resolves Future
+    → JSON-RPC response
+```
+
+**Key design decisions:**
+- Multiprocessing (not threading) for true parallelism — the TQ DLL is not thread-safe
+- Worker warmup: each worker pre-calls `get_market_data` and `get_trading_calendar` up to 5 times on startup to ensure TQ data is loaded before serving requests
+- Health check loop: every 30s calls `get_trading_calendar`; on failure, triggers full `reinitialize()` of all workers
+- `reinitialize()` stops workers, drains queues, restarts — used after tdxw.exe restarts
+- Connection file: each worker creates a unique `tms_remote_<timestamp>_<pid>_<random>.py` file in the TdxW directory for IPC
+
+## Common Issues
+
+**`Worker DLL load failed: [WinError 87]`** — `dll_path` is empty or invalid. Must point to `TdxW.exe`. The DLL path cannot be a directory; it must be the `.exe` file itself.
+
+**`Worker warmup failed after 5 attempts`** — TQ DLL not connecting. Ensure tdxw.exe has been launched at least once to initialize its connection files, or that `TDX_DLL_PATH` points to a working TdxW installation.
+
+**Server starts but all tool calls timeout** — workers failed to initialize; check logs for DLL or initialization errors. Run `get_trading_calendar` via health endpoint to see real error.

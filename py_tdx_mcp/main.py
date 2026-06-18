@@ -6,6 +6,8 @@ import json
 import logging
 from aiohttp import web
 
+from pathlib import Path
+
 from .config import Config
 from .log import setup_logging
 from .monitor import TdxMonitor
@@ -446,6 +448,8 @@ async def main():
     config.ports = args.port
     if args.dll_path:
         config.dll_path = args.dll_path
+        # Derive tdxw_path from dll_path (dll is in PYPlugins/, tdxw is one level up)
+        config.tdxw_path = str(Path(args.dll_path).parent.parent / "TdxW.exe")
 
     logger.info(f"TDX MCP Server 启动 (ports={config.ports})")
 
