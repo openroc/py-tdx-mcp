@@ -195,11 +195,14 @@ async def route_tool_call(pool: PoolManager, name: str, args: dict) -> dict:
         snaps = []
         for code in indices:
             r = await pool.submit("get_market_snapshot", code, [])
-            # Get Value from raw TQ response: {"ErrorId":"0","Value":{...}}
+            # pool.submit -> route_tool_call -> get_market_snapshot handler
+            # returns {"ErrorId":"0","Data":{"ErrorId":"0","Value":{...}}}
+            # So r["Data"]["Value"] is the inner snapshot dict with UpHome/DownHome
+            snap_data = {}
             if isinstance(r, dict) and r.get("ErrorId") == "0":
-                snaps.append(r.get("Value", {}))
-            else:
-                snaps.append({})
+                inner = r.get("Data", {})
+                snap_data = inner.get("Value", inner) if isinstance(inner, dict) else inner
+            snaps.append(snap_data)
         def to_val(snap: dict, field: str) -> int:
             if isinstance(snap, dict):
                 return int(snap.get(field, 0) or 0)
