@@ -90,11 +90,11 @@ class TqWorker(mp.Process):
             if task is None:
                 break
 
-            logger.info("Worker-%d 开始处理: %s (task=%d)", self.worker_id, task.method, task.id)
+            logger.debug("Worker-%d 开始处理: %s (task=%d)", self.worker_id, task.method, task.id)
             try:
                 data = self._call_method(task.method, task.args, task.kwargs)
                 self.result_queue.put(Result(id=task.id, worker_id=self.worker_id, success=True, data=data))
-                logger.info("Worker-%d 完成: %s (task=%d)", self.worker_id, task.method, task.id)
+                logger.debug("Worker-%d 完成: %s (task=%d)", self.worker_id, task.method, task.id)
             except KeyboardInterrupt:
                 raise
             except SystemExit:

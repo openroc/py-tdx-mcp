@@ -170,7 +170,7 @@ async def handle_mcp(request):
 
     # 工具列表
     if method == "tools/list":
-        logger.info("MCP tools/list")
+        logger.debug("MCP tools/list")
         return web.json_response({
             "jsonrpc": "2.0",
             "id": msg_id,
@@ -181,7 +181,7 @@ async def handle_mcp(request):
     if method == "tools/call":
         tool_name = params.get("name")
         arguments = params.get("arguments", {})
-        logger.info("MCP tools/call: %s", tool_name)
+        logger.debug("MCP tools/call: %s", tool_name)
 
         try:
             result = await route_tool_call(pool, tool_name, arguments)
@@ -488,7 +488,7 @@ async def access_log_middleware(request, handler):
         logger.info("客户端连接: %s", peer)
     connections[peer] = time.time()
 
-    logger.info("[%s] %s %s", peer, request.method, request.path)
+    logger.debug("[%s] %s %s", peer, request.method, request.path)
     return await handler(request)
 
 
