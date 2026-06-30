@@ -1,10 +1,14 @@
 """进程池管理"""
 import asyncio
+import glob
 import logging
 import multiprocessing as mp
+import os
 import queue
+import time
 from dataclasses import dataclass
 from enum import Enum
+from pathlib import Path
 from typing import Any
 
 from .config import Config
@@ -39,6 +43,8 @@ class PoolManager:
         self._running = False
         self._reinitializing = False
         self._result_loop_task: asyncio.Task | None = None
+        self._scaling_task: asyncio.Task | None = None
+        self._last_activity_time = 0.0  # time.time() of last _pending change
         self._monitor_restart_pending = False
 
     async def start(self):
@@ -47,20 +53,22 @@ class PoolManager:
         self._running = True
         if self._result_loop_task is None or self._result_loop_task.done():
             self._result_loop_task = asyncio.create_task(self._result_loop())
+        if self._scaling_task is None or self._scaling_task.done():
+            self._scaling_task = asyncio.create_task(self._scaling_loop())
         for _ in range(self.config.min_workers):
             await self._add_worker()
 
     async def stop(self):
         self._running = False
-        if self._result_loop_task and not self._result_loop_task.done():
-            self._result_loop_task.cancel()
-            try:
-                await asyncio.wait_for(self._result_loop_task, timeout=5.0)
-            except asyncio.CancelledError:
-                pass
-            except asyncio.TimeoutError:
-                self.logger.warning("_result_loop_task did not exit within 5s")
-            self._result_loop_task = None
+        for task_name in ("_result_loop_task", "_scaling_task"):
+            t = getattr(self, task_name, None)
+            if t and not t.done():
+                t.cancel()
+                try:
+                    await asyncio.wait_for(t, timeout=5.0)
+                except (asyncio.CancelledError, asyncio.TimeoutError):
+                    pass
+                setattr(self, task_name, None)
         for info in self.workers.values():
             try:
                 self.task_queue.put(None)
@@ -79,7 +87,23 @@ class PoolManager:
                 f.set_exception(Exception("Pool stopped"))
         self._pending.clear()
 
-    async def reinitialize(self, max_retries: int = 5, retry_delay: float = 1.0):
+    def _cleanup_stale_conn_files(self):
+        """清理 TdxW 目录中残留的 tms_remote_*.py 连接文件"""
+        try:
+            conn_dir = str(Path(self.config.dll_path).parent.parent)
+            pattern = os.path.join(conn_dir, "tms_remote_*.py")
+            stale = glob.glob(pattern)
+            if stale:
+                for f in stale:
+                    try:
+                        os.unlink(f)
+                    except Exception:
+                        pass
+                self.logger.info("清理了 %d 个残留连接文件", len(stale))
+        except Exception as e:
+            self.logger.debug("清理连接文件时出错: %s", e)
+
+    async def reinitialize(self, max_retries: int = 3, retry_delay: float = 1.0):
         """重启所有工作进程，内部重试直到 worker 全部启动（tdxw.exe 重启后调用）"""
         if self._reinitializing:
             return
@@ -88,6 +112,7 @@ class PoolManager:
             self.logger.info("正在重新初始化 TQ 工作池...")
             for attempt in range(max_retries):
                 await self.stop()
+                self._cleanup_stale_conn_files()
                 await asyncio.sleep(0.5)
                 self._drain_queue(self.task_queue)
                 self._drain_queue(self.result_queue)
@@ -142,6 +167,7 @@ class PoolManager:
 
         future = asyncio.Future()
         self._pending[task_id] = future
+        self._last_activity_time = time.time()
 
         task = Task(id=task_id, method=method, args=args, kwargs=kwargs)
         loop = asyncio.get_event_loop()
@@ -180,6 +206,47 @@ class PoolManager:
             for tid in expired:
                 self._pending.pop(tid, None)
 
+    async def _scaling_loop(self):
+        """后台自动伸缩：积压tasks扩容、空闲缩容"""
+        SCALE_INTERVAL = 5       # 检查间隔（秒）
+        SCALE_DOWN_IDLE = 30     # 空闲多久后缩容（秒）
+        try:
+            while self._running:
+                await asyncio.sleep(SCALE_INTERVAL)
+                if not self._running or self._reinitializing:
+                    continue
+                n_workers = len(self.workers)
+                n_pending = len(self._pending)
+                if n_pending >= n_workers and n_workers < self.config.max_workers:
+                    added = await self.scale_up()
+                    if added:
+                        self.logger.info("弹性扩容: worker=%d→%d, pending=%d", n_workers, n_workers + 1, n_pending)
+                elif n_pending == 0 and n_workers > self.config.min_workers:
+                    idle_secs = time.time() - self._last_activity_time
+                    if idle_secs > SCALE_DOWN_IDLE:
+                        removed = await self.scale_down()
+                        if removed:
+                            self.logger.info("弹性缩容: worker=%d→%d", n_workers, n_workers - 1)
+                elif n_pending > 0:
+                    self._last_activity_time = time.time()
+        except asyncio.CancelledError:
+            pass
+
     async def scale_up(self):
         if len(self.workers) < self.config.max_workers:
             await self._add_worker()
+            return True
+        return False
+
+    async def scale_down(self):
+        if len(self.workers) > self.config.min_workers:
+            wid, info = list(self.workers.items())[-1]
+            try:
+                self.task_queue.put(None)
+            except:
+                pass
+            info.process.join(timeout=3)
+            self.workers.pop(wid, None)
+            self.logger.info("Worker-%d 已缩容", wid)
+            return True
+        return False

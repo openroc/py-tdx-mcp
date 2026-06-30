@@ -4,6 +4,7 @@ import ssl_patch  # noqa: E402 修复 Windows 证书存储损坏问题
 import asyncio
 import json
 import logging
+import time
 from aiohttp import web
 
 from pathlib import Path
@@ -16,11 +17,18 @@ from .tools import get_tools
 
 
 class HealthCheckLoop:
-    def __init__(self, pool: PoolManager, interval: float = 30.0):
+    def __init__(self, pool: PoolManager, connections: dict, interval: float = 30.0):
         self.pool = pool
+        self.connections = connections
         self.interval = interval
         self._running = False
         self._task: asyncio.Task | None = None
+        self._consecutive_failures = 0
+        self._last_reinit_time = 0.0
+        self._reinit_cooldown = 60.0
+        self._max_cooldown = 300.0
+        self._conn_log_interval = 120.0
+        self._last_conn_log = 0.0
 
     async def start(self):
         self._running = True
@@ -37,29 +45,65 @@ class HealthCheckLoop:
             self._task = None
 
     async def _run(self):
+        logger = logging.getLogger("tdx")
         while self._running:
             try:
                 await asyncio.sleep(self.interval)
             except asyncio.CancelledError:
                 return
+
             try:
+                # 清理过期连接（超过 5 分钟无请求）
+                now = time.time()
+                stale = [k for k, v in self.connections.items() if now - v > 300]
+                for k in stale:
+                    logger.info("客户端断开: %s", k)
+                    self.connections.pop(k, None)
+
+                # 定时输出连接概况
+                if now - self._last_conn_log > self._conn_log_interval:
+                    n_conn = len(self.connections)
+                    n_workers = len(self.pool.workers)
+                    if n_conn > 0:
+                        logger.info("连接概况: %d 客户端, %d worker — %s", n_conn, n_workers, ", ".join(self.connections.keys()))
+                    self._last_conn_log = now
+
                 if self.pool._monitor_restart_pending:
-                    logging.getLogger("tdx").debug("Health check skipped: monitor restart in progress")
+                    logger.debug("Health check skipped: monitor restart in progress")
                     continue
+
                 result = await self.pool.submit("get_trading_calendar", "SH", "", "", 5)
-                if result.get("ErrorId") != "0":
-                    logging.getLogger("tdx").warning("Health check failed (ErrorId=%s), reinitializing pool", result.get("ErrorId"))
-                    await self.pool.reinitialize()
-                elif not result.get("Date"):
-                    logging.getLogger("tdx").warning("Health check returned empty Date, reinitializing pool")
-                    await self.pool.reinitialize()
-                else:
-                    logging.getLogger("tdx").debug("Health check OK")
+                if result.get("ErrorId") == "0" and result.get("Date"):
+                    self._consecutive_failures = 0
+                    logger.debug("Health check OK")
+                    continue
+
+                logger.warning("Health check primary probe failed (ErrorId=%s), trying fallback", result.get("ErrorId"))
+                fallback = await self.pool.submit("get_market_data", "000001.SH", "", "", "1d", 0, 1)
+                if fallback.get("ErrorId") == "0":
+                    logger.info("Health check fallback OK, skipping reinit")
+                    continue
+
+                self._consecutive_failures += 1
+                if now - self._last_reinit_time < self._reinit_cooldown:
+                    logger.warning(
+                        "Health check failed (consecutive=%d), reinit cooling down (%.0fs remaining), skipping",
+                        self._consecutive_failures,
+                        self._reinit_cooldown - (now - self._last_reinit_time),
+                    )
+                    continue
+
+                logger.warning(
+                    "Health check failed (ErrorId=%s, consecutive=%d), reinitializing pool",
+                    result.get("ErrorId"), self._consecutive_failures,
+                )
+                self._last_reinit_time = now
+                await self.pool.reinitialize()
+                self._reinit_cooldown = min(self._reinit_cooldown * 2, self._max_cooldown)
             except asyncio.CancelledError:
                 return
             except Exception as e:
-                logging.getLogger("tdx").warning("Health check exception: %s, reinitializing pool", e)
-                await self.pool.reinitialize()
+                logger.warning("Health check exception: %s", e)
 
 
 def _convert_stocks_to_str(stocks: list) -> str:
@@ -113,6 +157,7 @@ async def handle_mcp(request):
 
     # MCP 初始化
     if method == "initialize":
+        logger.info("MCP initialize")
         return web.json_response({
             "jsonrpc": "2.0",
             "id": msg_id,
@@ -125,6 +170,7 @@ async def handle_mcp(request):
 
     # 工具列表
     if method == "tools/list":
+        logger.info("MCP tools/list")
         return web.json_response({
             "jsonrpc": "2.0",
             "id": msg_id,
@@ -135,6 +181,7 @@ async def handle_mcp(request):
     if method == "tools/call":
         tool_name = params.get("name")
         arguments = params.get("arguments", {})
+        logger.info("MCP tools/call: %s", tool_name)
 
         try:
             result = await route_tool_call(pool, tool_name, arguments)
@@ -417,13 +464,50 @@ async def handle_health(request):
     })
 
 
+@web.middleware
+async def access_log_middleware(request, handler):
+    logger = request.app.get("logger", logging.getLogger("tdx"))
+    connections = request.app.get("_connected_peers", {})
+
+    # 从传输层取客户端地址（兼容 aiohttp 所有版本）
+    peer = "unknown"
+    try:
+        conn = getattr(request, "_connection", None) or getattr(request, "connection", None)
+        if conn is not None:
+            transport = getattr(conn, "transport", None) or getattr(conn, "_transport", None)
+            if transport:
+                info = transport.get_extra_info("peername")
+                if info:
+                    peer = f"{info[0]}:{info[1]}"
+    except Exception:
+        pass
+    if peer == "unknown":
+        peer = request.headers.get("X-Forwarded-For") or request.headers.get("Host", "unknown")
+
+    if peer not in connections:
+        logger.info("客户端连接: %s", peer)
+    connections[peer] = time.time()
+
+    logger.info("[%s] %s %s", peer, request.method, request.path)
+    return await handler(request)
+
+
+async def handle_mcp_get(request):
+    """处理 MCP Streamable HTTP 的 SSE 握手请求"""
+    logger = request.app.get("logger", logging.getLogger("tdx"))
+    logger.info("MCP SSE 握手请求")
+    return web.json_response({"jsonrpc": "2.0", "error": {"code": -32000, "message": "SSE not implemented, use POST"}}, status=400)
+
+
 async def init_app(config: Config, pool: PoolManager, logger):
-    app = web.Application()
+    app = web.Application(middlewares=[access_log_middleware])
     app["config"] = config
     app["pool"] = pool
     app["logger"] = logger
+    app["_connected_peers"] = {}
 
     app.router.add_post("/mcp", handle_mcp)
+    app.router.add_get("/mcp", handle_mcp_get)
     app.router.add_get("/health", handle_health)
 
     return app
@@ -472,7 +556,7 @@ async def main():
         logger.info("tdxw.exe 监控已启用: %s", config.tdxw_path)
 
     # Keep-alive 健康检查（每 30s 调用 get_trading_calendar 验证 TQ 连接）
-    health_check = HealthCheckLoop(pool, interval=30.0)
+    health_check = HealthCheckLoop(pool, app.get("_connected_peers", {}), interval=30.0)
     await health_check.start()
     logger.info("Keep-alive 健康检查已启用（间隔 30s）")
 

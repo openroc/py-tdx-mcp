@@ -20,6 +20,7 @@ class Task:
 @dataclass
 class Result:
     id: int
+    worker_id: int
     success: bool
     data: Any = None
     error: str = ""
@@ -49,13 +50,13 @@ class TqWorker(mp.Process):
             if init_result.get("ErrorId") != "0":
                 logger.error("Worker-%d initialize failed: %s", self.worker_id, init_result.get("Error"))
                 self.result_queue.put(Result(
-                    id=-1, success=False, error=f"初始化失败: {init_result.get('Error')}"
+                    id=-1, worker_id=self.worker_id, success=False, error=f"初始化失败: {init_result.get('Error')}"
                 ))
                 return
             logger.info("Worker-%d initialize success (run_id=%s)", self.worker_id, init_result.get("run_id"))
         except Exception as e:
             logger.error("Worker-%d DLL load failed: %s", self.worker_id, e)
-            self.result_queue.put(Result(id=-1, success=False, error=f"DLL加载失败: {e}"))
+            self.result_queue.put(Result(id=-1, worker_id=self.worker_id, success=False, error=f"DLL加载失败: {e}"))
             return
 
         # 预热 + 重试：与 Node health check 对齐，多次 InitConnect 直到数据可用
@@ -82,20 +83,37 @@ class TqWorker(mp.Process):
                 task = self.task_queue.get(timeout=1)
             except queue.Empty:
                 continue
+            except Exception as e:
+                logger.error("Worker-%d task queue error: %s", self.worker_id, e)
+                break
 
             if task is None:
                 break
 
+            logger.info("Worker-%d 开始处理: %s (task=%d)", self.worker_id, task.method, task.id)
             try:
-                result = self._call_method(task.method, task.args, task.kwargs)
-                self.result_queue.put(Result(id=task.id, success=True, data=result))
+                data = self._call_method(task.method, task.args, task.kwargs)
+                self.result_queue.put(Result(id=task.id, worker_id=self.worker_id, success=True, data=data))
+                logger.info("Worker-%d 完成: %s (task=%d)", self.worker_id, task.method, task.id)
+            except KeyboardInterrupt:
+                raise
+            except SystemExit:
+                raise
             except Exception as e:
-                self.result_queue.put(Result(id=task.id, success=False, error=str(e)))
+                logger.error("Worker-%d 处理 %s 失败: %s", self.worker_id, task.method, e)
+                self.result_queue.put(Result(id=task.id, worker_id=self.worker_id, success=False, error=str(e)))
 
             self.task_count += 1
 
         if self.tq:
-            self.tq.close()
+            try:
+                self.tq.close()
+            except KeyboardInterrupt:
+                raise
+            except SystemExit:
+                raise
+            except Exception as e:
+                logger.warning("Worker-%d close error (ignored): %s", self.worker_id, e)
 
     def _call_method(self, method: str, args: tuple, kwargs: dict) -> Any:
         if self.tq is None:

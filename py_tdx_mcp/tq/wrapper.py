@@ -127,6 +127,7 @@ class TqWrapper:
         if self._lib and self._run_id is not None:
             self._lib.CloseConnect(self._run_id, self._run_mode)
             self._run_id = None
+        self._cleanup_conn_file()
 
     def reinitialize(self) -> dict:
         try:
