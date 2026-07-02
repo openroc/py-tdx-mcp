@@ -1,15 +1,20 @@
-"""tdxw.exe 进程监控与自动重启"""
+"""tdxw.exe 进程监控 + GUI 登录检测 + 自动重启"""
 import asyncio
 import logging
 import os
 import subprocess
 import tempfile
+import time
 from pathlib import Path
 
 
-CHECK_INTERVAL = 5          # 检查间隔（秒）
-POST_START_WAIT = 3         # 启动 tdxw 后等待（秒）
-START_COOLDOWN = 15         # 启动冷却（秒）
+CHECK_INTERVAL = 5            # 进程检查间隔（秒）
+POST_START_WAIT = 3           # 启动 tdxw 后等待窗口出现的时间（秒）
+START_COOLDOWN = 15           # 启动冷却（秒）
+LOGIN_RETRY_COOLDOWN = 15     # GUI 登录重试冷却（秒）
+GUI_LOGIN_TIMEOUT = 30        # 每次登录尝试等待窗口的最长时间（秒）
+GUI_CHECK_INTERVAL = 30       # GUI 状态周期性检查间隔（秒）
+MAX_LOGIN_RETRIES = 10        # 最大登录重试次数（之后停止自动重试）
 
 
 def _ps_escape(s: str) -> str:
@@ -18,7 +23,16 @@ def _ps_escape(s: str) -> str:
 
 
 class TdxMonitor:
-    """监控 tdxw.exe 进程，异常退出时自动重启并重新初始化 TQ 工作池"""
+    """
+    监控 tdxw.exe 进程和 GUI 登录状态。
+
+    状态流：
+      NORMAL → 检测到进程不在 → 启动 tdxw → LOGIN_PENDING
+      LOGIN_PENDING → 登录成功 → pool.reinitialize() → NORMAL
+      LOGIN_PENDING → 登录失败 → 冷却后重试
+      NORMAL → 周期性 GUI 检测 → 发现登录页 → 自动重新登录
+                       → 进程消失 → 重启
+    """
 
     def __init__(self, tdxw_path: str, pool):
         self.tdxw_path = tdxw_path
@@ -31,7 +45,14 @@ class TdxMonitor:
         self.logger = logging.getLogger("tdx")
         self._running = False
         self._task: asyncio.Task | None = None
-        self._last_was_running = True
+
+        # 登录/重试状态
+        self.login_helper = None
+        self._login_attempts = 0
+        self._last_login_attempt = 0.0
+        self._last_gui_check = 0.0
+
+        # 启动状态
         self._last_start_attempt = 0.0
 
     async def start(self):
@@ -89,7 +110,7 @@ class TdxMonitor:
             return False
 
     async def _start_tdxw(self) -> bool:
-        now = __import__("time").time()
+        now = time.time()
         if now - self._last_start_attempt < START_COOLDOWN:
             self.logger.info("启动冷却中，跳过")
             return False
@@ -146,25 +167,93 @@ class TdxMonitor:
     async def _run(self):
         await asyncio.sleep(POST_START_WAIT)
         self._ensure_shortcut()
+
         while self._running:
             try:
                 running = self._is_running()
-                if running:
-                    self._last_was_running = True
+                now = time.time()
+
+                if not running:
+                    await self._handle_process_down()
                 else:
-                    self.logger.warning("TdxW.exe 未运行")
-                    if self._last_was_running:
-                        self.logger.warning("TdxW.exe 异常退出，准备重启")
-                    self.pool._monitor_restart_pending = True
-                    try:
-                        await self._start_tdxw()
-                        await asyncio.sleep(POST_START_WAIT)
-                    finally:
-                        self.pool._monitor_restart_pending = False
-                    await self.pool.reinitialize()
-                    self._last_was_running = False
+                    await self._handle_process_up(now)
+
             except asyncio.CancelledError:
                 break
             except Exception as e:
                 self.logger.error("TdxMonitor 异常: %s", e)
+
             await asyncio.sleep(CHECK_INTERVAL)
+
+    async def _handle_process_down(self):
+        """tdxw.exe 进程不存在 → 启动它"""
+        self.logger.warning("TdxW.exe 未运行，准备启动")
+        # P0-2: flag 在此处设置（startup 结果未知），由 _handle_process_up 在
+        # 登录成功后清除；若 startup 失败或登录放弃，由 finally 清除
+        self.pool._monitor_restart_pending = True
+        self._login_attempts = 0
+        try:
+            ok = await self._start_tdxw()
+            if ok:
+                await asyncio.sleep(POST_START_WAIT)
+                if self.login_helper:
+                    # 有登录辅助 → 标记 pending，flag 保持 True
+                    # 由 _handle_process_up 在登录成功后清除
+                    self.login_helper.mark_pending()
+                    self.logger.info("TdxW.exe 已启动，等待 GUI 登录")
+                    return
+                # 无登录辅助 → 立即 reinit
+                self.logger.info("TdxW.exe 已启动，初始化工作进程")
+                await self.pool.reinitialize()
+            else:
+                self.logger.error("TdxW.exe 启动失败")
+        finally:
+            # P0-2: 无 login_helper 时清除 flag；有 login_helper 时保持 True
+            # 直到 _handle_process_up 的登录成功路径将其清除
+            if not self.login_helper or not self.login_helper.pending:
+                self.pool._monitor_restart_pending = False
+
+    async def _handle_process_up(self, now: float):
+        """tdxw.exe 进程在运行 → 检查是否需要 GUI 登录"""
+
+        # --- Case 1: 登录待处理（刚启动或上次失败）---
+        if self.login_helper and self.login_helper.pending:
+            # 让 HealthCheckLoop 在整个登录窗口内跳过探针
+            self.pool._monitor_restart_pending = True
+
+            if self._login_attempts >= MAX_LOGIN_RETRIES:
+                self.logger.error("GUI 登录已重试 %d 次，放弃自动登录", MAX_LOGIN_RETRIES)
+                self.pool._monitor_restart_pending = False
+                self.login_helper.mark_succeeded()
+                return
+
+            if now - self._last_login_attempt < LOGIN_RETRY_COOLDOWN:
+                return
+
+            self._last_login_attempt = now
+            self._login_attempts += 1
+            self.logger.info(
+                "尝试 GUI 登录（第 %d/%d 次）",
+                self._login_attempts, MAX_LOGIN_RETRIES,
+            )
+
+            ok = await self.login_helper.wait_and_login(timeout=GUI_LOGIN_TIMEOUT)
+            if ok:
+                self.pool._monitor_restart_pending = False
+                self.logger.info("GUI 登录成功，初始化工作进程")
+                await self.pool.reinitialize()
+                self._login_attempts = 0
+            else:
+                self.logger.error(
+                    "GUI 登录失败，%s 秒后重试", LOGIN_RETRY_COOLDOWN,
+                )
+            return
+
+        # --- Case 2: 已登录，周期性 GUI 健康检查 ---
+        if self.login_helper and self.login_helper.succeeded:
+            if now - self._last_gui_check < GUI_CHECK_INTERVAL:
+                return
+            self._last_gui_check = now
+
+            self.logger.debug("执行周期性 GUI 状态检测")
+            await self.login_helper.check_and_login(timeout=15.0)

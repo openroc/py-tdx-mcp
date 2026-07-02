@@ -58,6 +58,36 @@ def _read_ini_config() -> dict[str, str]:
     return tdx_section
 
 
+# INI keys for login / GUI coordinates
+_INI_KEY_TDXW_USERNAME = "tdxw_username"
+_INI_KEY_TDXW_PASSWORD = "tdxw_password"
+_INI_KEY_TDXW_LOGIN_METHOD = "tdxw_login_method"
+
+# GUI coordinate ini keys (map directly to tdx_helper.tdxw_config keys)
+_COORD_INI_KEYS = [
+    "username_input_rel_x",
+    "username_input_rel_y",
+    "password_input_rel_x",
+    "password_input_rel_y",
+    "login_button_rel_x",
+    "login_button_rel_y",
+    "close_button_offset_x",
+    "close_button_offset_y",
+]
+
+# GUI coordinate env var prefix
+_COORD_ENV_PREFIX = "TDX_COORD_"
+
+
+def _read_int_env(name: str, default: int = 0) -> int:
+    """Read an integer from environment, returning *default* on missing / invalid."""
+    v = os.environ.get(name, "")
+    try:
+        return int(v) if v else default
+    except ValueError:
+        return default
+
+
 @dataclass
 class Config:
     host: str = "0.0.0.0"
@@ -67,6 +97,9 @@ class Config:
     dll_path: str = ""
     auth_token: str | None = None
     tdxw_path: str = ""
+    tdxw_username: str = ""
+    tdxw_password: str = ""
+    tdxw_login_method: str = "sendkeys"
 
     @staticmethod
     def _tdx_path(base: str, relative: str) -> str:
@@ -74,13 +107,41 @@ class Config:
         p = Path(base) / relative
         return str(p.resolve()) if p.exists() else ""
 
+    def tdxw_coordinate_overrides(self) -> dict:
+        """
+        Return a dict of coordinate overrides read from env vars (TDX_COORD_*)
+        and config.ini. Only includes keys whose value differs from 0 / default.
+        """
+        overrides: dict[str, int] = {}
+
+        # 1. Environment variables (highest priority)
+        for key in _COORD_INI_KEYS:
+            env_name = _COORD_ENV_PREFIX + key.upper()
+            val = _read_int_env(env_name)
+            if val != 0:
+                overrides[key] = val
+
+        # 2. config.ini (lower priority — won't override env if already set)
+        ini_tdx = _read_ini_config()
+        for key in _COORD_INI_KEYS:
+            if key in overrides:
+                continue  # already set by env
+            raw = ini_tdx.get(key, "")
+            if raw:
+                try:
+                    overrides[key] = int(raw)
+                except ValueError:
+                    pass
+
+        return overrides
+
     @classmethod
     def from_env(cls) -> "Config":
         """
         Load config with precedence:
-        1. config.ini [tdx] new_tdx_mock_folder (lowest priority)
-        2. TDX_DLL_PATH / TDX_TDXW_PATH env vars (override ini)
-        3. --dll-path CLI arg (set dll_path explicitly)
+        1. config.ini [tdx] (lowest priority)
+        2. Environment variables (override ini)
+        3. --dll-path / --port CLI args (highest, set *after* from_env call)
         """
         # Base values from config.ini
         ini_tdx = _read_ini_config()
@@ -100,6 +161,11 @@ class Config:
             cls._tdx_path(ini_mock_folder, "TdxW.exe") if ini_mock_folder else ""
         )
 
+        # Credentials: env > ini
+        tdxw_username = os.environ.get("TDX_TDXW_USERNAME") or ini_tdx.get(_INI_KEY_TDXW_USERNAME, "")
+        tdxw_password = os.environ.get("TDX_TDXW_PASSWORD") or ini_tdx.get(_INI_KEY_TDXW_PASSWORD, "")
+        tdxw_login_method = os.environ.get("TDX_LOGIN_METHOD") or ini_tdx.get(_INI_KEY_TDXW_LOGIN_METHOD, "sendkeys")
+
         return cls(
             host=os.environ.get("TDX_HOST", "0.0.0.0"),
             ports=ports,
@@ -108,4 +174,7 @@ class Config:
             dll_path=dll_path,
             auth_token=os.environ.get("MCP_AUTH_TOKEN"),
             tdxw_path=tdxw_path,
+            tdxw_username=tdxw_username,
+            tdxw_password=tdxw_password,
+            tdxw_login_method=tdxw_login_method,
         )

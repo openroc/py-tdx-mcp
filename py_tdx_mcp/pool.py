@@ -46,6 +46,10 @@ class PoolManager:
         self._scaling_task: asyncio.Task | None = None
         self._last_activity_time = 0.0  # time.time() of last _pending change
         self._monitor_restart_pending = False
+        # P0-1: track which worker is assigned which task so scale_down can skip busy workers
+        self._pending_task_workers: dict[int, int] = {}  # task_id -> worker_id
+        self._worker_task_counts: dict[int, int] = {}     # worker_id -> pending task count
+        self._reinit_lock = asyncio.Lock()  # P1-1: prevent concurrent reinitialize
 
     async def start(self):
         if self._running:
@@ -104,32 +108,31 @@ class PoolManager:
             self.logger.debug("清理连接文件时出错: %s", e)
 
     async def reinitialize(self, max_retries: int = 3, retry_delay: float = 1.0):
-        """重启所有工作进程，内部重试直到 worker 全部启动（tdxw.exe 重启后调用）"""
-        if self._reinitializing:
-            return
-        self._reinitializing = True
-        try:
-            self.logger.info("正在重新初始化 TQ 工作池...")
-            for attempt in range(max_retries):
-                await self.stop()
-                self._cleanup_stale_conn_files()
-                await asyncio.sleep(0.5)
-                self._drain_queue(self.task_queue)
-                self._drain_queue(self.result_queue)
-                await self.start()
-                await asyncio.sleep(2)
-                alive = sum(1 for info in self.workers.values() if info.process.is_alive())
-                if alive >= self.config.min_workers:
-                    self.logger.info("TQ 工作池重新初始化成功（重试 %d/%d）", attempt + 1, max_retries)
-                    return
-                self.logger.warning(
-                    "TQ 池重试 %d/%d: 仅 %d/%d worker 存活",
-                    attempt + 1, max_retries, alive, self.config.min_workers,
-                )
-                await asyncio.sleep(retry_delay)
-            self.logger.error("TQ 工作池重新初始化失败，已达最大重试次数")
-        finally:
-            self._reinitializing = False
+        """重启所有工作进程，内部重试直到 worker 全部启动（tdxw.exe 重试后调用）"""
+        async with self._reinit_lock:
+            return await self._reinitialize_impl(max_retries, retry_delay)
+
+    async def _reinitialize_impl(self, max_retries: int = 3, retry_delay: float = 1.0):
+        """实际的重初始化逻辑（须在 _reinit_lock 保护下调用）"""
+        self.logger.info("正在重新初始化 TQ 工作池...")
+        for attempt in range(max_retries):
+            await self.stop()
+            self._cleanup_stale_conn_files()
+            await asyncio.sleep(0.5)
+            self._drain_queue(self.task_queue)
+            self._drain_queue(self.result_queue)
+            await self.start()
+            await asyncio.sleep(2)
+            alive = sum(1 for info in self.workers.values() if info.process.is_alive())
+            if alive >= self.config.min_workers:
+                self.logger.info("TQ 工作池重新初始化成功（重试 %d/%d）", attempt + 1, max_retries)
+                return
+            self.logger.warning(
+                "TQ 池重试 %d/%d: 仅 %d/%d worker 存活",
+                attempt + 1, max_retries, alive, self.config.min_workers,
+            )
+            await asyncio.sleep(retry_delay)
+        self.logger.error("TQ 工作池重新初始化失败，已达最大重试次数")
 
     def _drain_queue(self, q: mp.Queue):
         try:
@@ -169,6 +172,14 @@ class PoolManager:
         self._pending[task_id] = future
         self._last_activity_time = time.time()
 
+        # P0-1: 轮询分配任务到空闲 worker（task_count 最低者）以支持 scale_down
+        # 注意：多 worker 时选中的 worker 可能还在处理上一个任务，scale_down 仍需检查 task_count
+        workers_by_count = sorted(self.workers.keys(), key=lambda wid: self._worker_task_counts.get(wid, 0))
+        assigned_worker = workers_by_count[0] if workers_by_count else -1
+        self._pending_task_workers[task_id] = assigned_worker
+        if assigned_worker >= 0:
+            self._worker_task_counts[assigned_worker] = self._worker_task_counts.get(assigned_worker, 0) + 1
+
         task = Task(id=task_id, method=method, args=args, kwargs=kwargs)
         loop = asyncio.get_event_loop()
         await loop.run_in_executor(None, self.task_queue.put, task)
@@ -180,6 +191,10 @@ class PoolManager:
             return {"ErrorId": "-2", "Error": f"Task {method} timeout"}
         finally:
             self._pending.pop(task_id, None)
+            # P0-1: 如果 future 已从 _pending 移除（超时），对应 worker 的计数仍需清理
+            self._pending_task_workers.pop(task_id, None)
+            if assigned_worker >= 0:
+                self._worker_task_counts[assigned_worker] = max(0, self._worker_task_counts.get(assigned_worker, 1) - 1)
 
     async def _result_loop(self):
         """在 asyncio 事件循环中处理 result_queue"""
@@ -195,11 +210,16 @@ class PoolManager:
                 continue
 
             future = self._pending.get(result.id)
+            # P0-1: 检查 future 是否仍存在且未完成（超时则已被 finally 块移除）
             if future and not future.done():
                 if result.success:
                     future.set_result(result.data)
                 else:
                     future.set_exception(Exception(result.error))
+            # P0-1: 无论结果是否被正常处理，都需要清理 worker 任务计数
+            wid = self._pending_task_workers.pop(result.id, None)
+            if wid is not None and wid >= 0:
+                self._worker_task_counts[wid] = max(0, self._worker_task_counts.get(wid, 1) - 1)
 
             # 清理过期的 pending
             expired = [tid for tid, f in self._pending.items() if f.done()]
@@ -239,14 +259,21 @@ class PoolManager:
         return False
 
     async def scale_down(self):
-        if len(self.workers) > self.config.min_workers:
-            wid, info = list(self.workers.items())[-1]
-            try:
-                self.task_queue.put(None)
-            except:
-                pass
-            info.process.join(timeout=3)
-            self.workers.pop(wid, None)
-            self.logger.info("Worker-%d 已缩容", wid)
-            return True
-        return False
+        if len(self.workers) <= self.config.min_workers:
+            return False
+        # P0-1: 只选择没有待处理任务的 worker（_worker_task_counts == 0）
+        idle_workers = [wid for wid, info in self.workers.items() if self._worker_task_counts.get(wid, 0) == 0]
+        if not idle_workers:
+            self.logger.debug("scale_down 跳过: 所有 worker 仍有待处理任务")
+            return False
+        wid = idle_workers[0]
+        info = self.workers[wid]
+        try:
+            self.task_queue.put(None)
+        except:
+            pass
+        info.process.join(timeout=3)
+        self.workers.pop(wid, None)
+        self._worker_task_counts.pop(wid, None)
+        self.logger.info("Worker-%d 已缩容", wid)
+        return True

@@ -11,6 +11,7 @@ from pathlib import Path
 
 from .config import Config
 from .log import setup_logging
+from .login_helper import TdxLoginHelper
 from .monitor import TdxMonitor
 from .pool import PoolManager
 from .tools import get_tools
@@ -552,6 +553,21 @@ async def main():
     monitor = None
     if config.tdxw_path:
         monitor = TdxMonitor(config.tdxw_path, pool)
+
+        # 构建 GUI 登录辅助模块（仅在配置了凭据时生效）
+        if config.tdxw_username:
+            login_helper = TdxLoginHelper(
+                username=config.tdxw_username,
+                password=config.tdxw_password,
+                login_method=config.tdxw_login_method,
+                coordinate_overrides=config.tdxw_coordinate_overrides(),
+            )
+            monitor.login_helper = login_helper
+            logger.info(
+                "tdxw GUI 登录已启用（用户: %s, 方法: %s）",
+                config.tdxw_username, config.tdxw_login_method,
+            )
+
         await monitor.start()
         logger.info("tdxw.exe 监控已启用: %s", config.tdxw_path)
 

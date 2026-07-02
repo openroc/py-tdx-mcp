@@ -16,4 +16,4 @@ requires = ["setuptools>=61.0"]
 build-backend = "setuptools.build_meta"
 
 [tool.setuptools]
-packages = ["py_tdx_mcp", "py_tdx_mcp.tq"]
+packages = ["py_tdx_mcp", "py_tdx_mcp.tq", "py_tdx_mcp.tdx_helper"]
