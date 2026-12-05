@@ -743,6 +743,7 @@ async def main():
     logger = setup_logging(args.log_level)
     config = Config.from_env()
     config.ports = args.port
+    config.log_level = args.log_level
     if args.dll_path:
         config.dll_path = args.dll_path
         # Derive tdxw_path from dll_path (dll is in PYPlugins/, tdxw is one level up)

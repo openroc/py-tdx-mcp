@@ -94,6 +94,13 @@ HTTP POST /mcp → handle_mcp() → route_tool_call()
   configured) before building the pool, so the pool is never built against a not-yet-ready client.
   `pool._bootstrap_done` marks that first build; the monitor skips its own rebuild until then.
 
+**Logging:**
+- Main-process and worker logs end up in the same file: `<cwd>/logs/tdx-<date>.log` (plus stderr).
+- Workers do **not** write the file themselves (avoids concurrent writes from multiple processes): they ship every
+  record over `pool.log_queue`, and `PoolManager._log_loop()` writes it through the `tdx` logger, tagged
+  `[W-<pid>]`. The log channel is closed last in `stop()` so shutdown messages are flushed too.
+- The worker's log level follows `--log-level` (`config.log_level`); records below the level are dropped by the parent.
+
 ## Common Issues
 
 **`Worker DLL load failed: [WinError 87]`** — `dll_path` is empty or invalid. Must point to `TdxW.exe`. The DLL path cannot be a directory; it must be the `.exe` file itself.

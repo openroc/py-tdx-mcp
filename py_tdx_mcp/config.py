@@ -100,6 +100,7 @@ class Config:
     tdxw_username: str = ""
     tdxw_password: str = ""
     tdxw_login_method: str = "sendkeys"
+    log_level: str = "INFO"
 
     @staticmethod
     def _tdx_path(base: str, relative: str) -> str:

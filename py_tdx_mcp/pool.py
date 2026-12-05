@@ -43,6 +43,7 @@ class PoolManager:
         self.task_queue: mp.Queue = mp.Queue()
         self.result_queue: mp.Queue = mp.Queue()
         self.init_queue: mp.Queue = mp.Queue()   # worker 初始化状态上报通道
+        self.log_queue: mp.Queue = mp.Queue()     # worker 日志上报通道（父进程统一写日志文件）
         self.next_worker_id = 0
         self._next_task_id = 0
         self._pending: dict[int, asyncio.Future] = {}
@@ -51,6 +52,8 @@ class PoolManager:
         self._result_loop_task: asyncio.Task | None = None
         self._scaling_task: asyncio.Task | None = None
         self._watchdog_task: asyncio.Task | None = None
+        self._log_loop_task: asyncio.Task | None = None
+        self._log_running = False
         self._spawned_at: dict[int, float] = {}      # worker_id -> 启动时间
         self._consecutive_init_failures = 0
         self._bootstrap_done = False   # 首次建池是否已由启动流程尝试过
@@ -73,6 +76,9 @@ class PoolManager:
             self._scaling_task = asyncio.create_task(self._scaling_loop())
         if self._watchdog_task is None or self._watchdog_task.done():
             self._watchdog_task = asyncio.create_task(self._watchdog_loop())
+        self._log_running = True
+        if self._log_loop_task is None or self._log_loop_task.done():
+            self._log_loop_task = asyncio.create_task(self._log_loop())
         for _ in range(self.config.min_workers):
             await self._add_worker()
 
@@ -100,6 +106,17 @@ class PoolManager:
         if join_tasks:
             await asyncio.gather(*join_tasks, return_exceptions=True)
         self.workers.clear()
+        # F: worker 已全部退出，日志通道最后关闭，保证收尾日志也写进主日志文件
+        self._log_running = False
+        log_task = self._log_loop_task
+        if log_task and not log_task.done():
+            log_task.cancel()
+            try:
+                await asyncio.wait_for(log_task, timeout=5.0)
+            except (asyncio.CancelledError, asyncio.TimeoutError):
+                pass
+        self._log_loop_task = None
+        self._drain_log_queue()
         for tid, f in list(self._pending.items()):
             if not f.done():
                 f.set_exception(Exception("Pool stopped"))
@@ -269,6 +286,8 @@ class PoolManager:
             task_queue=self.task_queue,
             result_queue=self.result_queue,
             init_queue=self.init_queue,
+            log_queue=self.log_queue,
+            log_level=self.config.log_level,
         )
         info = WorkerInfo(id=worker_id, process=process, state=WorkerState.IDLE)
         self.workers[worker_id] = info
@@ -419,6 +438,38 @@ class PoolManager:
             expired = [tid for tid, f in self._pending.items() if f.done()]
             for tid in expired:
                 self._pending.pop(tid, None)
+
+    async def _log_loop(self):
+        """F: 接收 worker 上报的日志，由主进程写入主日志文件"""
+        loop = asyncio.get_event_loop()
+        while self._log_running:
+            try:
+                item = await loop.run_in_executor(
+                    None, lambda: self.log_queue.get(timeout=0.5)
+                )
+            except queue.Empty:
+                continue
+            except Exception:
+                continue
+            self._write_worker_log(item)
+
+    def _write_worker_log(self, item):
+        try:
+            level, text = item
+            self.logger.log(int(level), "%s", text)
+        except Exception:
+            pass
+
+    def _drain_log_queue(self):
+        """把队列里剩余的 worker 日志写完（关闭日志通道前调用）"""
+        while True:
+            try:
+                item = self.log_queue.get_nowait()
+            except queue.Empty:
+                return
+            except Exception:
+                return
+            self._write_worker_log(item)
 
     async def _scaling_loop(self):
         """后台自动伸缩：积压tasks扩容、空闲缩容"""

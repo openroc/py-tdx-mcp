@@ -26,9 +26,29 @@ class Result:
     error: str = ""
 
 
+class _WorkerLogHandler(logging.Handler):
+    """把 worker 的日志记录送到父进程。
+
+    由父进程统一写入主日志文件，避免多个子进程并发写同一个文件造成日志交错/丢行。
+    """
+
+    def __init__(self, log_queue: "mp.Queue"):
+        super().__init__(logging.DEBUG)
+        self.log_queue = log_queue
+
+    def emit(self, record: logging.LogRecord):
+        try:
+            self.log_queue.put(
+                (record.levelno, "[W-%d] %s" % (record.process, record.getMessage()))
+            )
+        except Exception:
+            pass
+
+
 class TqWorker(mp.Process):
     def __init__(self, worker_id: int, dll_path: str, task_queue: mp.Queue, result_queue: mp.Queue,
-                 init_queue: "mp.Queue | None" = None):
+                 init_queue: "mp.Queue | None" = None, log_queue: "mp.Queue | None" = None,
+                 log_level: str = "INFO"):
         super().__init__()
         self.worker_id = worker_id
         self.dll_path = dll_path
@@ -36,6 +56,9 @@ class TqWorker(mp.Process):
         self.result_queue = result_queue
         # 初始化状态上报通道：父进程据此判断 TQ 连接是否真的建立成功
         self.init_queue = init_queue
+        # 日志上报通道：父进程据此把 worker 日志写进主日志文件
+        self.log_queue = log_queue
+        self.log_level = log_level
         self.tq: TqWrapper | None = None
         self.task_count = 0
 
@@ -50,11 +73,17 @@ class TqWorker(mp.Process):
 
     def run(self):
         logger = logging.getLogger("tdx")
-        if not logger.handlers:
+        for h in list(logger.handlers):
+            logger.removeHandler(h)
+        if self.log_queue is not None:
+            # F: 日志交给父进程统一写入主日志文件
+            logger.addHandler(_WorkerLogHandler(self.log_queue))
+        else:
             h = logging.StreamHandler(sys.stderr)
             h.setFormatter(logging.Formatter("%(asctime)s [%(levelname)s] [W-%(process)d] %(message)s", datefmt="%H:%M:%S"))
             logger.addHandler(h)
-            logger.setLevel(logging.INFO)
+        logger.setLevel(getattr(logging, str(self.log_level).upper(), logging.INFO))
+        logger.propagate = False
 
         self.tq = TqWrapper(self.dll_path)
         try:
