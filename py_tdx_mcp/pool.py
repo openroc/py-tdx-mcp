@@ -15,6 +15,11 @@ from .config import Config
 from .worker import TqWorker, Task, Result
 
 
+WATCHDOG_INTERVAL = 5          # 存活巡检间隔（秒）
+SPAWN_GRACE = 20               # 新建 worker 的宽限期（秒），期内退出视为初始化失败
+MAX_CONSECUTIVE_INIT_FAILURES = 3   # 连续初始化失败达到该次数后停止自动补充
+
+
 class WorkerState(Enum):
     INITIALIZING = "initializing"
     IDLE = "idle"
@@ -45,6 +50,10 @@ class PoolManager:
         self._reinitializing = False
         self._result_loop_task: asyncio.Task | None = None
         self._scaling_task: asyncio.Task | None = None
+        self._watchdog_task: asyncio.Task | None = None
+        self._spawned_at: dict[int, float] = {}      # worker_id -> 启动时间
+        self._consecutive_init_failures = 0
+        self._bootstrap_done = False   # 首次建池是否已由启动流程尝试过
         self._last_activity_time = 0.0  # time.time() of last _pending change
         self._monitor_restart_pending = False
         # P0-1: track which worker is assigned which task so scale_down can skip busy workers
@@ -62,12 +71,14 @@ class PoolManager:
             self._result_loop_task = asyncio.create_task(self._result_loop())
         if self._scaling_task is None or self._scaling_task.done():
             self._scaling_task = asyncio.create_task(self._scaling_loop())
+        if self._watchdog_task is None or self._watchdog_task.done():
+            self._watchdog_task = asyncio.create_task(self._watchdog_loop())
         for _ in range(self.config.min_workers):
             await self._add_worker()
 
     async def stop(self):
         self._running = False
-        for task_name in ("_result_loop_task", "_scaling_task"):
+        for task_name in ("_result_loop_task", "_scaling_task", "_watchdog_task"):
             t = getattr(self, task_name, None)
             if t and not t.done():
                 t.cancel()
@@ -180,6 +191,7 @@ class PoolManager:
         for wid in dead:
             info = self.workers.pop(wid)
             self._worker_task_counts.pop(wid, None)
+            self._spawned_at.pop(wid, None)
             try:
                 info.process.join(timeout=0.1)
             except Exception:
@@ -223,6 +235,7 @@ class PoolManager:
             else:
                 ok, detail = await self._probe_healthy()
                 if ok:
+                    self._consecutive_init_failures = 0
                     self.logger.info(
                         "TQ 工作池重新初始化成功（重试 %d/%d，探针: %s）",
                         attempt + 1, max_retries, detail,
@@ -259,8 +272,86 @@ class PoolManager:
         )
         info = WorkerInfo(id=worker_id, process=process, state=WorkerState.IDLE)
         self.workers[worker_id] = info
+        self._spawned_at[worker_id] = time.time()
         process.start()
         return worker_id
+
+    async def _watchdog_loop(self):
+        """D: worker 存活巡检 —— 死进程立即剔除并补充新 worker"""
+        while self._running:
+            try:
+                await asyncio.sleep(WATCHDOG_INTERVAL)
+            except asyncio.CancelledError:
+                return
+            if not self._running:
+                return
+            try:
+                await self._watchdog_tick()
+            except asyncio.CancelledError:
+                return
+            except Exception as e:
+                self.logger.error("存活巡检异常: %s", e)
+
+    async def _watchdog_tick(self):
+        """一次巡检：剔除死 worker，必要时补充"""
+        now = time.time()
+        dead = [wid for wid, info in self.workers.items() if not info.process.is_alive()]
+        if not dead:
+            # 池里 worker 都活着且已过宽限期 → 复位连续失败计数
+            if len(self.workers) >= self.config.min_workers:
+                self._consecutive_init_failures = 0
+            return
+
+        for wid in dead:
+            info = self.workers.pop(wid, None)
+            if info is None:
+                continue
+            self._worker_task_counts.pop(wid, None)
+            spawned = self._spawned_at.pop(wid, now)
+            age = now - spawned
+            try:
+                info.process.join(timeout=0.1)
+            except Exception:
+                pass
+            code = info.process.exitcode
+            if age < SPAWN_GRACE:
+                self._consecutive_init_failures += 1
+                self.logger.error(
+                    "Worker-%d 启动后 %.1fs 内退出（exitcode=%s），判定为初始化失败（连续 %d 次）",
+                    wid, age, code, self._consecutive_init_failures,
+                )
+            else:
+                self.logger.error(
+                    "Worker-%d 异常退出（exitcode=%s，已运行 %.0fs）", wid, code, age
+                )
+            self._fail_tasks_of_worker(wid)
+
+        if self._consecutive_init_failures >= MAX_CONSECUTIVE_INIT_FAILURES:
+            if self._consecutive_init_failures == MAX_CONSECUTIVE_INIT_FAILURES:
+                self.logger.error(
+                    "连续 %d 次 worker 初始化失败，暂停自动补充与扩容，等待健康检查重建池",
+                    self._consecutive_init_failures,
+                )
+            return
+
+        missing = self.config.min_workers - len(self.workers)
+        for _ in range(max(0, missing)):
+            wid = await self._add_worker()
+            if wid is None:
+                break
+            self.logger.info("补充 worker: Worker-%d（当前 %d/%d）",
+                             wid, len(self.workers), self.config.min_workers)
+
+    def _fail_tasks_of_worker(self, wid: int):
+        """worker 进程已死 → 立即让它在途的任务失败，而不是干等 30s 超时"""
+        for tid, owner in list(self._pending_task_workers.items()):
+            if owner != wid:
+                continue
+            future = self._pending.get(tid)
+            if future is not None and not future.done():
+                future.set_exception(Exception(f"Worker-{wid} 已退出，任务中断"))
+            self._pending_task_workers.pop(tid, None)
+            self._pending.pop(tid, None)
 
     async def submit(self, method: str, *args, _timeout: int = 30, **kwargs) -> dict:
         if not self._running:
@@ -356,6 +447,12 @@ class PoolManager:
             pass
 
     async def scale_up(self):
+        # 连续初始化失败时不再盲目扩容（否则会不断拉起注定失败的 worker）
+        if self._consecutive_init_failures >= MAX_CONSECUTIVE_INIT_FAILURES:
+            self.logger.debug(
+                "scale_up 跳过: 连续 %d 次 worker 初始化失败", self._consecutive_init_failures
+            )
+            return False
         if len(self.workers) < self.config.max_workers:
             await self._add_worker()
             return True

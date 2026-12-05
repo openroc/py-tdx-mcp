@@ -269,6 +269,10 @@ class TdxMonitor:
                     return
                 # 无登录辅助 → 立即 reinit
                 self.logger.info("TdxW.exe 已启动，初始化工作进程")
+                if not self.pool._bootstrap_done:
+                    # 首次建池由启动流程（_bootstrap_pool）负责，避免重复重建
+                    self.logger.info("工作池尚未建立，交由启动流程处理")
+                    return
                 ok = await self.pool.reinitialize()
                 if not ok:
                     self.logger.error("TdxW.exe 已启动，但 TQ 工作池初始化失败（客户端尚未就绪？）")
@@ -308,6 +312,10 @@ class TdxMonitor:
             if ok:
                 self.pool._monitor_restart_pending = False
                 self.logger.info("GUI 登录成功，初始化工作进程")
+                if not self.pool._bootstrap_done:
+                    # 首次建池由启动流程负责
+                    self.logger.info("工作池尚未建立，交由启动流程处理")
+                    return
                 ok = await self.pool.reinitialize()
                 if not ok:
                     self.logger.error("GUI 登录成功，但 TQ 工作池初始化失败")

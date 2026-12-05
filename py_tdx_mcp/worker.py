@@ -92,6 +92,10 @@ class TqWorker(mp.Process):
             time.sleep(1)
         else:
             logger.error("Worker-%d warmup failed after 5 attempts", self.worker_id)
+            # B: 预热失败说明这个 worker 不可用，退出进程让 pool 重新拉起，
+            # 而不是继续用一个连不上 TQ 的 worker 服务请求
+            self._report_init(False, "预热失败（5 次尝试均未取到数据）")
+            return
 
         while True:
             try:

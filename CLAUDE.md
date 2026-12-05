@@ -83,6 +83,17 @@ HTTP POST /mcp → handle_mcp() → route_tool_call()
   normal loop starts/登录/重建池). Throttled: ≥10 min between restarts, ≤3 per hour.
 - `HealthCheckLoop.monitor` must be assigned (`health_check.monitor = monitor`) for escalation to work.
 
+**Worker lifecycle (fail fast, self-repair):**
+- A worker that cannot initialize the DLL **or fails its 5 warmup attempts exits** instead of serving errors;
+  the pool pulls up a replacement (`_watchdog_loop`, every 5s). Tasks assigned to a dead worker fail immediately
+  (`_fail_tasks_of_worker`) instead of hanging for the 30s submit timeout.
+- A worker that dies within `SPAWN_GRACE` (20s) counts as an init failure. After `MAX_CONSECUTIVE_INIT_FAILURES` (3)
+  the pool stops auto-replenishing *and* stops auto-scaling, waiting for the health check to rebuild the pool —
+  otherwise a broken client would cause an endless spawn loop.
+- Startup order: `_bootstrap_pool()` waits for the client to be running (and GUI-logged-in when a login helper is
+  configured) before building the pool, so the pool is never built against a not-yet-ready client.
+  `pool._bootstrap_done` marks that first build; the monitor skips its own rebuild until then.
+
 ## Common Issues
 
 **`Worker DLL load failed: [WinError 87]`** — `dll_path` is empty or invalid. Must point to `TdxW.exe`. The DLL path cannot be a directory; it must be the `.exe` file itself.

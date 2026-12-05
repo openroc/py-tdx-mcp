@@ -80,6 +80,11 @@ class HealthCheckLoop:
                     logger.debug("Health check skipped: monitor restart in progress")
                     continue
 
+                if not self.pool._running:
+                    # 工作池尚未建立（等待客户端就绪），跳过探针
+                    logger.debug("Health check skipped: pool not ready")
+                    continue
+
                 result = await self.pool.submit("get_trading_calendar", "SH", "", "", 5)
                 if result.get("ErrorId") == "0" and result.get("Date"):
                     self._consecutive_failures = 0
@@ -690,6 +695,42 @@ async def init_app(config: Config, pool: PoolManager, logger):
     return app
 
 
+async def _client_ready(monitor) -> bool:
+    """客户端是否已就绪：进程在运行，且（若启用 GUI 登录）已登录完成"""
+    if monitor is None:
+        return True
+    if not monitor._is_running():
+        return False
+    helper = monitor.login_helper
+    if helper is not None and not helper.succeeded:
+        return False
+    return True
+
+
+async def _bootstrap_pool(pool, monitor, wait_timeout: float = 300.0):
+    """E: 等待客户端就绪后再建立工作池。
+
+    旧行为：服务器一启动就建池，而客户端此时通常还没启动/没登录，
+    worker 初始化必然失败一次，随后健康检查再重建一次（并打断在途请求）。
+    新行为：先等客户端就绪，再用 reinitialize() 建池（内部带探针校验）。
+    """
+    logger = logging.getLogger("tdx")
+    deadline = time.time() + wait_timeout
+    while time.time() < deadline:
+        if await _client_ready(monitor):
+            break
+        await asyncio.sleep(3)
+    else:
+        logger.warning("等待 TdxW.exe 客户端就绪超时（%.0fs），仍尝试建立工作池", wait_timeout)
+
+    ok = await pool.reinitialize()
+    pool._bootstrap_done = True
+    if ok:
+        logger.info("TQ 工作池已就绪（探针通过）")
+    else:
+        logger.error("TQ 工作池建立失败，等待健康检查或监控流程重试")
+
+
 async def main():
     import argparse
     parser = argparse.ArgumentParser(description="TDX MCP Server")
@@ -722,9 +763,6 @@ async def main():
         sites.append(site)
         logger.info(f"服务运行在 http://{config.host}:{p}")
 
-    # 后台初始化工作进程池，不阻塞服务器
-    asyncio.create_task(pool.start())
-
     # 监控 tdxw.exe（仅在路径存在时启用）
     monitor = None
     if config.tdxw_path:
@@ -746,6 +784,10 @@ async def main():
 
         await monitor.start()
         logger.info("tdxw.exe 监控已启用: %s", config.tdxw_path)
+
+    # 后台初始化工作进程池，不阻塞服务器
+    # E: 等客户端就绪后再建池，避免"池先起、客户端未登录"的启动竞态
+    asyncio.create_task(_bootstrap_pool(pool, monitor))
 
     # Keep-alive 健康检查（每 30s 调用 get_trading_calendar 验证 TQ 连接）
     health_check = HealthCheckLoop(pool, app.get("_connected_peers", {}), interval=30.0)
