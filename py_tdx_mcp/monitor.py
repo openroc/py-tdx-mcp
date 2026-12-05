@@ -69,17 +69,33 @@ class TdxMonitor:
                 pass
             self._task = None
 
-    @staticmethod
-    def _is_running() -> bool:
+    def _is_running(self) -> bool:
+        # 方法1: PowerShell .NET API（无控制台依赖，无编码问题）
+        try:
+            r = subprocess.run(
+                [
+                    "powershell", "-NoProfile", "-Command",
+                    "[Diagnostics.Process.GetProcessesByName('TdxW')].Count -gt 0",
+                ],
+                capture_output=True, text=True, timeout=5,
+                creationflags=subprocess.CREATE_NO_WINDOW,
+            )
+            if r.stdout.strip() == "True":
+                return True
+        except Exception as e:
+            self.logger.debug("PowerShell 进程检测失败: %s", e)
+
+        # 方法2: tasklist 回退（不区分大小写）
         try:
             r = subprocess.run(
                 ["tasklist", "/FI", "IMAGENAME eq TdxW.exe", "/NH"],
                 capture_output=True, text=True, timeout=5,
                 creationflags=subprocess.CREATE_NO_WINDOW,
             )
-            return "TdxW.exe" in r.stdout
-        except Exception:
-            return False
+            return "tdxw.exe" in r.stdout.lower()
+        except Exception as e:
+            self.logger.warning("tasklist 进程检测失败: %s", e)
+            return True  # fail-safe: 不确定时不启动新实例
 
     def _ensure_shortcut(self):
         """使用 PowerShell COM 创建快捷方式（实现自动登录）"""
@@ -172,6 +188,7 @@ class TdxMonitor:
             try:
                 running = self._is_running()
                 now = time.time()
+                self.logger.debug("TdxW.exe 检测结果: %s", "运行中" if running else "未运行")
 
                 if not running:
                     await self._handle_process_down()
