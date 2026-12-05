@@ -97,6 +97,54 @@ class TdxMonitor:
             self.logger.warning("tasklist 进程检测失败: %s", e)
             return True  # fail-safe: 不确定时不启动新实例
 
+    def kill_tdxw(self) -> bool:
+        """强制结束 tdxw.exe 进程（进程还在但 TQ 已死时使用）。
+
+        按可执行文件路径精确匹配，避免误杀机器上其它目录的 TdxW.exe 实例。
+        """
+        script = (
+            "$target = '{target}'\n"
+            "$killed = 0\n"
+            "Get-Process -Name TdxW -ErrorAction SilentlyContinue | "
+            "Where-Object { $_.Path -eq $target } | "
+            "ForEach-Object {{ Stop-Process -Id $_.Id -Force -ErrorAction SilentlyContinue; $killed++ }}\n"
+            "Write-Output $killed\n"
+        ).format(target=_ps_escape(self.tdxw_path))
+        try:
+            r = subprocess.run(
+                ["powershell", "-ExecutionPolicy", "Bypass", "-NoProfile", "-Command", "-"],
+                input=script, capture_output=True, text=True, timeout=20,
+                creationflags=subprocess.CREATE_NO_WINDOW,
+            )
+            out = (r.stdout or "").strip().splitlines()
+            killed = out[-1].strip() if out else ""
+            if killed.isdigit() and int(killed) > 0:
+                self.logger.info("TdxW.exe 进程已强制结束（%s 个）", killed)
+                return True
+            self.logger.warning(
+                "未找到匹配的 TdxW.exe 进程（路径 %s）", self.tdxw_path
+            )
+            return False
+        except Exception as e:
+            self.logger.warning("结束 TdxW.exe 异常: %s", e)
+            return False
+
+    async def request_restart(self, reason: str = "") -> bool:
+        """请求重启 tdxw.exe 客户端。
+
+        只负责结束进程，随后交回监控主循环，由它走标准流程
+        （检测到进程消失 → 启动 → GUI 登录 → 池重建）。
+        """
+        self.logger.warning("请求重启 TdxW.exe 客户端: %s", reason or "未说明原因")
+        killed = self.kill_tdxw()
+        if killed:
+            # 让 HealthCheckLoop 在客户端重启窗口内跳过探针
+            self.pool._monitor_restart_pending = True
+            return True
+        # 进程可能本来就不在（或杀不掉）→ 交由监控主循环 5 秒内自行检测
+        self.logger.warning("未能结束 TdxW.exe 进程，交由监控主循环处理")
+        return False
+
     def _ensure_shortcut(self):
         """使用 PowerShell COM 创建快捷方式（实现自动登录）"""
         if os.path.isfile(self.shortcut_path):
@@ -221,7 +269,9 @@ class TdxMonitor:
                     return
                 # 无登录辅助 → 立即 reinit
                 self.logger.info("TdxW.exe 已启动，初始化工作进程")
-                await self.pool.reinitialize()
+                ok = await self.pool.reinitialize()
+                if not ok:
+                    self.logger.error("TdxW.exe 已启动，但 TQ 工作池初始化失败（客户端尚未就绪？）")
             else:
                 self.logger.error("TdxW.exe 启动失败")
         finally:
@@ -258,7 +308,9 @@ class TdxMonitor:
             if ok:
                 self.pool._monitor_restart_pending = False
                 self.logger.info("GUI 登录成功，初始化工作进程")
-                await self.pool.reinitialize()
+                ok = await self.pool.reinitialize()
+                if not ok:
+                    self.logger.error("GUI 登录成功，但 TQ 工作池初始化失败")
                 self._login_attempts = 0
             else:
                 self.logger.error(

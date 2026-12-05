@@ -27,14 +27,26 @@ class Result:
 
 
 class TqWorker(mp.Process):
-    def __init__(self, worker_id: int, dll_path: str, task_queue: mp.Queue, result_queue: mp.Queue):
+    def __init__(self, worker_id: int, dll_path: str, task_queue: mp.Queue, result_queue: mp.Queue,
+                 init_queue: "mp.Queue | None" = None):
         super().__init__()
         self.worker_id = worker_id
         self.dll_path = dll_path
         self.task_queue = task_queue
         self.result_queue = result_queue
+        # 初始化状态上报通道：父进程据此判断 TQ 连接是否真的建立成功
+        self.init_queue = init_queue
         self.tq: TqWrapper | None = None
         self.task_count = 0
+
+    def _report_init(self, ok: bool, message: str):
+        """向父进程上报 TQ 初始化结果"""
+        if self.init_queue is None:
+            return
+        try:
+            self.init_queue.put((self.worker_id, bool(ok), str(message)))
+        except Exception:
+            pass
 
     def run(self):
         logger = logging.getLogger("tdx")
@@ -49,13 +61,16 @@ class TqWorker(mp.Process):
             init_result = self.tq.initialize()
             if init_result.get("ErrorId") != "0":
                 logger.error("Worker-%d initialize failed: %s", self.worker_id, init_result.get("Error"))
+                self._report_init(False, init_result.get("Error") or "初始化失败")
                 self.result_queue.put(Result(
                     id=-1, worker_id=self.worker_id, success=False, error=f"初始化失败: {init_result.get('Error')}"
                 ))
                 return
             logger.info("Worker-%d initialize success (run_id=%s)", self.worker_id, init_result.get("run_id"))
+            self._report_init(True, f"run_id={init_result.get('run_id')}")
         except Exception as e:
             logger.error("Worker-%d DLL load failed: %s", self.worker_id, e)
+            self._report_init(False, f"DLL加载失败: {e}")
             self.result_queue.put(Result(id=-1, worker_id=self.worker_id, success=False, error=f"DLL加载失败: {e}"))
             return
 

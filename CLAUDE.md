@@ -73,6 +73,16 @@ HTTP POST /mcp → handle_mcp() → route_tool_call()
 - `reinitialize()` stops workers, drains queues, restarts — used after tdxw.exe restarts
 - Connection file: each worker creates a unique `tms_remote_<timestamp>_<pid>_<random>.py` file in the TdxW directory for IPC
 
+**Self-healing (pool rebuild → client restart):**
+- `PoolManager.reinitialize()` returns **True only when TQ is actually usable** — worker init status reported
+  over `init_queue` + one real probe call (`get_trading_calendar`, fallback `get_market_data`).
+  Process liveness alone is *not* a success criterion (a worker can be alive while its DLL connection is broken).
+- Dead workers are pruned from the pool (`_prune_dead_workers`) so tasks are never assigned to a dead process.
+- Health check escalation: probe fails → pool rebuild → rebuild still unusable → **restart TdxW.exe client**
+  (`TdxMonitor.request_restart()`, kills the process matching `config.tdxw_path` by full path, then the monitor's
+  normal loop starts/登录/重建池). Throttled: ≥10 min between restarts, ≤3 per hour.
+- `HealthCheckLoop.monitor` must be assigned (`health_check.monitor = monitor`) for escalation to work.
+
 ## Common Issues
 
 **`Worker DLL load failed: [WinError 87]`** — `dll_path` is empty or invalid. Must point to `TdxW.exe`. The DLL path cannot be a directory; it must be the `.exe` file itself.
@@ -82,3 +92,5 @@ HTTP POST /mcp → handle_mcp() → route_tool_call()
 **Server starts but all tool calls timeout** — workers failed to initialize; check logs for DLL or initialization errors. Run `get_trading_calendar` via health endpoint to see real error.
 
 **`get_market_updown_count` returns all zeros** — TQ `GetREPORTInStr` returns snapshot data directly without `ErrorId`/`Value` wrapping. The response is `{'ItemNum': '...', 'UpHome': '972', 'DownHome': '1308', ...}` — extract fields directly from the dict, not from nested `Value` or `Data` layers.
+
+**`TQ 工作池重新初始化失败，已达最大重试次数`** — the pool was rebuilt but TQ is still unusable. The log line above it states the reason (worker 初始化失败 / 探针失败). The health check then escalates to restarting the TdxW.exe client; if that also fails, check whether the client is logged in (GUI) and whether `tms_remote_*.py` connection files pile up in the TdxW directory.

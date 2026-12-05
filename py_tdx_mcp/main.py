@@ -18,6 +18,11 @@ from .tools import get_tools
 
 
 class HealthCheckLoop:
+    # 客户端重启节流：避免与客户端自身的启动/登录流程互相打架
+    CLIENT_RESTART_COOLDOWN = 600.0     # 两次客户端重启之间的最小间隔（秒）
+    CLIENT_RESTART_MAX_PER_HOUR = 3     # 滑动窗口内最多重启客户端次数
+    CLIENT_RESTART_WINDOW = 3600.0      # 滑动窗口长度（秒）
+
     def __init__(self, pool: PoolManager, connections: dict, interval: float = 30.0):
         self.pool = pool
         self.connections = connections
@@ -30,6 +35,8 @@ class HealthCheckLoop:
         self._max_cooldown = 300.0
         self._conn_log_interval = 120.0
         self._last_conn_log = 0.0
+        self.monitor = None                       # TdxMonitor，用于升级为重启客户端
+        self._client_restarts: list[float] = []   # 客户端重启时间戳
 
     async def start(self):
         self._running = True
@@ -76,6 +83,7 @@ class HealthCheckLoop:
                 result = await self.pool.submit("get_trading_calendar", "SH", "", "", 5)
                 if result.get("ErrorId") == "0" and result.get("Date"):
                     self._consecutive_failures = 0
+                    self._reinit_cooldown = 60.0
                     logger.debug("Health check OK")
                     continue
 
@@ -99,12 +107,50 @@ class HealthCheckLoop:
                     result.get("ErrorId"), self._consecutive_failures,
                 )
                 self._last_reinit_time = now
-                await self.pool.reinitialize()
+                reinit_ok = await self.pool.reinitialize()
+                if reinit_ok:
+                    self._consecutive_failures = 0
+                    self._reinit_cooldown = 60.0
+                    continue
+
                 self._reinit_cooldown = min(self._reinit_cooldown * 2, self._max_cooldown)
+                # 池重建后 TQ 仍不可用 → 重建池对客户端侧故障无效，升级为重启客户端
+                await self._escalate_client_restart(
+                    now, f"池重建后 TQ 连接仍不可用（ErrorId={result.get('ErrorId')}）"
+                )
             except asyncio.CancelledError:
                 return
             except Exception as e:
                 logger.warning("Health check exception: %s", e)
+
+    def _client_restart_allowed(self, now: float) -> bool:
+        """客户端重启节流判断"""
+        self._client_restarts = [
+            t for t in self._client_restarts if now - t < self.CLIENT_RESTART_WINDOW
+        ]
+        if self._client_restarts and now - self._client_restarts[-1] < self.CLIENT_RESTART_COOLDOWN:
+            return False
+        return len(self._client_restarts) < self.CLIENT_RESTART_MAX_PER_HOUR
+
+    async def _escalate_client_restart(self, now: float, reason: str) -> bool:
+        """升级处理：重启 TdxW.exe 客户端（由 monitor 走标准启动/登录流程）"""
+        logger = logging.getLogger("tdx")
+        if self.monitor is None:
+            logger.error("TQ 连接不可用且池重建无效，但未启用客户端监控，无法自动恢复: %s", reason)
+            return False
+        if not self._client_restart_allowed(now):
+            logger.error(
+                "TQ 连接不可用且池重建无效，但客户端重启已达节流上限"
+                "（%d 次/%d 秒），不再重启: %s",
+                self.CLIENT_RESTART_MAX_PER_HOUR, int(self.CLIENT_RESTART_WINDOW), reason,
+            )
+            return False
+        logger.error("TQ 连接不可用且池重建无效，重启 TdxW.exe 客户端: %s", reason)
+        ok = await self.monitor.request_restart(reason)
+        # 无论是否成功结束进程都计入节流，避免反复重启
+        self._client_restarts.append(now)
+        self._reinit_cooldown = 60.0
+        return ok
 
 
 def _convert_stocks_to_str(stocks: list) -> str:
@@ -703,6 +749,7 @@ async def main():
 
     # Keep-alive 健康检查（每 30s 调用 get_trading_calendar 验证 TQ 连接）
     health_check = HealthCheckLoop(pool, app.get("_connected_peers", {}), interval=30.0)
+    health_check.monitor = monitor  # 探针+池重建均无效时，升级为重启客户端
     await health_check.start()
     logger.info("Keep-alive 健康检查已启用（间隔 30s）")
 
