@@ -135,6 +135,116 @@ def _normalize_response(name: str, result: dict) -> dict:
     return result
 
 
+def _unwrap(result) -> dict:
+    """把 DLL 原始返回统一成 {ErrorId, Data} 信封（与 Node 的 toUnified 一致）。"""
+    if not isinstance(result, dict):
+        return {"ErrorId": "0", "Data": result}
+    error_id = result.get("ErrorId")
+    if not isinstance(error_id, str) or not error_id:
+        return {"ErrorId": "0", "Data": result}
+    if error_id != "0":
+        return {"ErrorId": error_id, "Data": result.get("Data"), "Error": result.get("Error", "")}
+    data = result.get("Value")
+    if data is None:
+        data = result.get("Data")
+    if data is None:
+        data = result
+    return {"ErrorId": "0", "Data": data}
+
+
+def _filter_fields(raw: dict, field_list: list) -> dict:
+    """按字段名过滤 K 线结果（大小写不敏感）。
+
+    TQ DLL 的 K 线返回有三种形态：
+    - 平铺字段（实际观察到的）：`{"Date": [...], "Open": [...], ..., "ErrorId": "0"}`
+    - `Value` 包裹的字段字典：`{"ErrorId": "0", "Value": {"Date": [...]}}`
+    - 记录数组：`{"ErrorId": "0", "Value": [{"date": ..., "open": ...}]}`
+
+    `Date` 属于索引字段，始终保留，否则行数据失去意义。
+    若请求的字段一个都匹配不到，则原样返回（避免误伤）。
+    """
+    if not field_list or not isinstance(raw, dict):
+        return raw
+    wanted = {str(f).lower() for f in field_list}
+    value = raw.get("Value")
+
+    if isinstance(value, dict):
+        matched = [k for k in value if k.lower() in wanted]
+        if not matched:
+            return raw
+        kept = {k: value[k] for k in value if k.lower() in wanted or k.lower() == "date"}
+        out = dict(raw)
+        out["Value"] = kept
+        return out
+
+    if isinstance(value, list):
+        filtered = []
+        for rec in value:
+            if not isinstance(rec, dict):
+                filtered.append(rec)
+                continue
+            hit = {k for k in rec if k.lower() in wanted}
+            if not hit:
+                # 请求的字段一个都匹配不上 -> 原样返回，避免误伤
+                filtered.append(rec)
+                continue
+            keep = set(hit)
+            if "date" in rec:
+                keep.add("date")  # 索引字段始终保留
+            filtered.append({k: rec[k] for k in keep})
+        out = dict(raw)
+        out["Value"] = filtered
+        return out
+
+    # 平铺形态：字段直接在顶层
+    matched = [k for k in raw if k.lower() in wanted]
+    if not matched:
+        return raw
+    return {k: v for k, v in raw.items()
+            if k.lower() in wanted or k.lower() == "date" or k == "ErrorId"}
+
+
+def _strip_run_id(result):
+    """去掉 prodata 返回中的 run_id 字段（与 Node 的 getScjyValue 一致）。"""
+    if isinstance(result, dict):
+        result.pop("run_id", None)
+    return result
+
+
+def _extract_dates(results: dict) -> list:
+    """从各股票的原始 K 线结果中提取日期列表。
+
+    兼容三种形态：平铺字段（`{"Date": [...]}`，实际观察到）、
+    `Value` 包裹的字段字典、以及记录数组（`[{"date": ...}]`）。
+    """
+    dates: list = []
+    for raw in results.values():
+        if not isinstance(raw, dict):
+            continue
+        value = raw.get("Value")
+        seq = []
+        if isinstance(value, dict):
+            for key in ("Date", "date"):
+                if isinstance(value.get(key), list):
+                    seq = value[key]
+                    break
+        elif isinstance(value, list):
+            seq = [rec.get("date") for rec in value
+                   if isinstance(rec, dict) and rec.get("date")]
+        elif isinstance(raw.get("Date"), list):
+            seq = raw["Date"]
+        for date in seq:
+            if date and date not in dates:
+                dates.append(date)
+    return dates
+
+
+# TQ DLL 支持的 K 线周期（见 docs/mcp-api/get_market_data.md）
+VALID_PERIODS = {"5m", "15m", "30m", "1h", "1d", "1w", "1mon", "1m", "10m", "45d", "1q", "1y"}
+# TQ DLL 仅支持这三种周期的历史数据下载（其它周期由这三种生成）
+VALID_KLINE_PERIODS = {"1d", "1m", "5m"}
+
+
 async def handle_mcp(request):
     config: Config = request.app["config"]
     pool: PoolManager = request.app["pool"]
@@ -214,27 +324,41 @@ async def route_tool_call(pool: PoolManager, name: str, args: dict) -> dict:
         end_time = args.get("endTime", "")
         count = args.get("count", -1)
         dividend_type = args.get("dividendType", "none")
-        fill_data = args.get("fillData", False)
+        field_list = args.get("fieldList", [])
+        # fillData: TQ DLL 的 GetHISDATsInStr 没有向后填充能力，该参数仅保留兼容
+
+        if not stock_list:
+            return {"ErrorId": "-1", "Error": "stockList 不能为空"}
+        if str(period).lower() not in VALID_PERIODS:
+            return {
+                "ErrorId": "-5",
+                "Error": f"周期格式错误：{period}（支持 {', '.join(sorted(VALID_PERIODS))}）",
+            }
 
         # dividend_type: none=10, front=1, back=2 (as per tqcenter.py)
         dt_map = {"none": 10, "front": 1, "back": 2}
-        dt = dt_map.get(dividend_type, 0)
+        dt = dt_map.get(str(dividend_type).lower(), 0)
+        count = int(count) if isinstance(count, (int, float)) else -1
 
         results = {}
+        errors = {}
         for code in stock_list:
             r = await pool.submit("get_market_data", code, start_time, end_time, period, dt, count)
             if isinstance(r, dict) and r.get("ErrorId") == "0":
-                results[code] = r
-        return {"ErrorId": "0", "Data": results}
+                results[code] = _filter_fields(r, field_list)
+            else:
+                errors[code] = (r.get("Error") if isinstance(r, dict) else None) or "未知错误"
+        if not results and errors:
+            return {"ErrorId": "-7", "Error": "所有股票行情获取失败", "Errors": errors}
+        out = {"ErrorId": "0", "Data": results}
+        if errors:
+            out["Errors"] = errors
+        return out
 
     # get_market_snapshot
     if name == "get_market_snapshot":
         result = await pool.submit("get_market_snapshot", args.get("stockCode", ""), args.get("fieldList", []))
-        if not isinstance(result, dict):
-            return {"ErrorId": "0", "Data": result}
-        if "ErrorId" not in result or not isinstance(result.get("ErrorId"), str) or not result["ErrorId"]:
-            return {"ErrorId": "0", "Data": result}
-        return {"ErrorId": result.get("ErrorId", "0"), "Data": result.get("Value", result)}
+        return _unwrap(result)
 
     # get_market_updown_count - 聚合三大指数涨跌家数
     if name == "get_market_updown_count":
@@ -245,18 +369,18 @@ async def route_tool_call(pool: PoolManager, name: str, args: dict) -> dict:
             r = await pool.submit("get_market_snapshot", code, [])
             # pool.submit returns raw TQ dict directly: {'ItemNum': '4672', 'UpHome': '972', ...}
             snaps.append(r if isinstance(r, dict) else {})
-        result = {"ErrorId": "0"}
+        data = {}
         total_up = 0
         total_down = 0
         for i, label in enumerate(labels):
             snap = snaps[i]
             up = int(snap.get("UpHome", 0) or 0)
             down = int(snap.get("DownHome", 0) or 0)
-            result[label] = {"upHome": up, "downHome": down}
+            data[label] = {"upHome": up, "downHome": down}
             total_up += up
             total_down += down
-        result["Total"] = {"upHome": total_up, "downHome": total_down}
-        return result
+        data["Total"] = {"upHome": total_up, "downHome": total_down}
+        return {"ErrorId": "0", "Data": data}
 
     # get_stock_list
     if name == "get_stock_list":
@@ -291,10 +415,11 @@ async def route_tool_call(pool: PoolManager, name: str, args: dict) -> dict:
             r = await pool.submit("get_market_data", code,
                                   args.get("startTime", ""),
                                   args.get("endTime", ""),
-                                  args.get("period", "1d"))
+                                  args.get("period", "1d"),
+                                  10)  # dividend_type=none，与 Node 的默认一致
             if isinstance(r, dict) and r.get("ErrorId") == "0":
                 results[code] = r
-        return {"ErrorId": "0", "Data": {"dates": [], "data": results}}
+        return {"ErrorId": "0", "Data": {"dates": _extract_dates(results), "data": results}}
 
     # get_sector_list
     if name == "get_sector_list":
@@ -309,7 +434,7 @@ async def route_tool_call(pool: PoolManager, name: str, args: dict) -> dict:
 
     # get_stock_info
     if name == "get_stock_info":
-        return await pool.submit("get_stock_info", args.get("stockCode", ""))
+        return _unwrap(await pool.submit("get_stock_info", args.get("stockCode", "")))
 
     # get_financial_data - type 1
     if name == "get_financial_data":
@@ -318,7 +443,7 @@ async def route_tool_call(pool: PoolManager, name: str, args: dict) -> dict:
                                 args.get("fieldList", []),
                                 args.get("startTime", ""),
                                 args.get("endTime", ""),
-                                args.get("reportType", "report_time"))
+                                args.get("reportType", "announce_time"))
 
     # get_financial_data_by_date - type 2
     if name == "get_financial_data_by_date":
@@ -336,14 +461,13 @@ async def route_tool_call(pool: PoolManager, name: str, args: dict) -> dict:
                                 args.get("startTime", ""),
                                 args.get("endTime", ""))
 
-    # get_gpjy_value_by_date - type 3 + date field
+    # get_gpjy_value_by_date - type 3 + year/mmdd
     if name == "get_gpjy_value_by_date":
-        y, md = args.get("year", 0), args.get("mmdd", 0)
-        date_str = f"{y}{md:02d}" if (y or md) else ""
         return await pool.submit("get_gpjy_value_by_date",
                                 args.get("stockList", []),
                                 args.get("fieldList", []),
-                                date_str)
+                                args.get("year", 0),
+                                args.get("mmdd", 0))
 
     # get_bkjy_value - type 5
     if name == "get_bkjy_value":
@@ -353,28 +477,27 @@ async def route_tool_call(pool: PoolManager, name: str, args: dict) -> dict:
                                 args.get("startTime", ""),
                                 args.get("endTime", ""))
 
-    # get_bkjy_value_by_date - type 5 + date field
+    # get_bkjy_value_by_date - type 5 + year/mmdd
     if name == "get_bkjy_value_by_date":
-        y, md = args.get("year", 0), args.get("mmdd", 0)
-        date_str = f"{y}{md:02d}" if (y or md) else ""
         return await pool.submit("get_bkjy_value_by_date",
                                 args.get("stockList", []),
                                 args.get("fieldList", []),
-                                date_str)
+                                args.get("year", 0),
+                                args.get("mmdd", 0))
 
     # get_scjy_value - type 7
     if name == "get_scjy_value":
-        return await pool.submit("get_scjy_value",
+        return _strip_run_id(await pool.submit("get_scjy_value",
                                 args.get("fieldList", []),
                                 args.get("startTime", ""),
-                                args.get("endTime", ""))
+                                args.get("endTime", "")))
 
     # get_scjy_value_by_date - type 8
     if name == "get_scjy_value_by_date":
-        return await pool.submit("get_scjy_value_by_date",
+        return _strip_run_id(await pool.submit("get_scjy_value_by_date",
                                 args.get("fieldList", []),
                                 args.get("year", 0),
-                                args.get("mmdd", 0))
+                                args.get("mmdd", 0)))
 
     # get_gp_one_data - type 9
     if name == "get_gp_one_data":
@@ -444,14 +567,21 @@ async def route_tool_call(pool: PoolManager, name: str, args: dict) -> dict:
                                   args.get("count", 1))
 
     # refresh_cache
+    # TQ DLL 只提供 ReFreshCacheAll（全量刷新），market / force 无对应底层能力，接收但忽略
     if name == "refresh_cache":
         return await pool.submit("refresh_cache")
 
     # refresh_kline
     if name == "refresh_kline":
+        period = args.get("period", "1d")
+        if str(period).lower() not in VALID_KLINE_PERIODS:
+            return {
+                "ErrorId": "-5",
+                "Error": f"周期格式错误：{period}（刷新K线仅支持 {', '.join(sorted(VALID_KLINE_PERIODS))}）",
+            }
         return await pool.submit("refresh_kline",
                                   args.get("stockList", []),
-                                  args.get("period", "1d"))
+                                  period)
 
     return {"ErrorId": "-1", "Error": f"Unknown tool: {name}"}
 

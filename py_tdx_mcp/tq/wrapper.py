@@ -75,6 +75,27 @@ def _parse(raw) -> dict:
         return {"ErrorId": "-1", "Error": f"Invalid: {text[:200] if text else 'empty'}"}
 
 
+# 季报分界点（MMDD）
+_QUARTER_ENDS = (331, 630, 930, 1231)
+
+
+def _quarter_date(year: int, mmdd: int) -> str:
+    """把 (year, mmdd) 转换为 YYYYMMDD 日期串。
+
+    仅当 year > 0 且 mmdd 是季报分界点（331/630/930/1231）时能唯一确定一个日期；
+    其余组合（最新一期、倒数第 N 期、向前推 N 年同期）无法用日期串表达，返回空串，
+    由 DLL 按 year/mmdd 自行解释。
+    """
+    try:
+        year = int(year)
+        mmdd = int(mmdd)
+    except (TypeError, ValueError):
+        return ""
+    if year > 0 and mmdd in _QUARTER_ENDS:
+        return f"{year:04d}{mmdd:04d}"
+    return ""
+
+
 class TqWrapper:
     def __init__(self, dll_path: str, connection_path: str = ""):
         self.dll_path = dll_path
@@ -202,7 +223,20 @@ class TqWrapper:
             block_code = "BKCODE." + block_code
         elif block_type == 2:
             block_code = "QH." + block_code
-        return self._call_no_retry(lambda: self._lib.GetBlockStocksInStr(self._run_id, _b(block_code), list_type, 5000))
+        r = self._call_no_retry(lambda: self._lib.GetBlockStocksInStr(self._run_id, _b(block_code), list_type, 5000))
+        if list_type != 0:
+            return r
+        # list_type=0: 返回代码列表，需要把 .1/.0/.2 后缀还原为 .SH/.SZ/.BJ
+        stocks = r.get("Value", r.get("Data"))
+        if not isinstance(stocks, list):
+            return r
+        return {
+            "ErrorId": r.get("ErrorId", "0"),
+            "Value": [
+                s.replace(".1", ".SH").replace(".0", ".SZ").replace(".2", ".BJ") if isinstance(s, str) else s
+                for s in stocks
+            ],
+        }
 
     def get_stock_info(self, code: str, timeout: int = 10000) -> dict:
         return self._call_no_retry(lambda: self._lib.GetSTOCKInStr(self._run_id, _b(code), timeout))
@@ -276,11 +310,14 @@ class TqWrapper:
         results = self._prodata_multi(tmpl, stock_list, timeout)
         return {"ErrorId": "0", "Data": results}
 
-    def get_gpjy_value_by_date(self, stock_list: list, field_list: list, date: str, timeout: int = 10000) -> dict:
+    def get_gpjy_value_by_date(self, stock_list: list, field_list: list, year: int = 0, mmdd: int = 0, timeout: int = 10000) -> dict:
         if not stock_list:
             return {"ErrorId": "-1", "Error": "stock_list is empty"}
         tmpl = {"id": self._run_id, "type": "3", "code": "",
-                "table_list": field_list, "date": date}
+                "table_list": field_list, "year": year, "mmdd": mmdd}
+        date = _quarter_date(year, mmdd)
+        if date:
+            tmpl["date"] = date
         results = self._prodata_multi(tmpl, stock_list, timeout)
         return {"ErrorId": "0", "Data": results}
 
@@ -294,11 +331,14 @@ class TqWrapper:
         results = self._prodata_multi(tmpl, stock_list, timeout)
         return {"ErrorId": "0", "Data": results}
 
-    def get_bkjy_value_by_date(self, stock_list: list, field_list: list, date: str, timeout: int = 10000) -> dict:
+    def get_bkjy_value_by_date(self, stock_list: list, field_list: list, year: int = 0, mmdd: int = 0, timeout: int = 10000) -> dict:
         if not stock_list:
             return {"ErrorId": "-1", "Error": "stock_list is empty"}
         tmpl = {"id": self._run_id, "type": "5", "code": "",
-                "table_list": field_list, "date": date}
+                "table_list": field_list, "year": year, "mmdd": mmdd}
+        date = _quarter_date(year, mmdd)
+        if date:
+            tmpl["date"] = date
         results = self._prodata_multi(tmpl, stock_list, timeout)
         return {"ErrorId": "0", "Data": results}
 
