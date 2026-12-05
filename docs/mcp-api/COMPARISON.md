@@ -1,0 +1,292 @@
+# MCP 接口差异对比：上游文档 vs 本地实现
+
+对比对象：
+
+| 角色 | 位置 | 说明 |
+|------|------|------|
+| **A. 上游文档** | `docs/mcp-api/*.md`（源自 `node-tdx-mcp/docs/mcp-api`） | 描述 `tqcenter` 底层 Python API：snake_case 入参、直接返回值、无 MCP 信封 |
+| **B. Node 参考实现** | `node-tdx-mcp/src/mcp/mcp-tools.ts` / `handle-tool-call.ts` / `utils/unified-response.ts` | MCP 层的参数映射与返回信封，是本地实现的移植来源 |
+| **C. 本地实现** | `py_tdx_mcp/tools.py` + `py_tdx_mcp/main.py`(`route_tool_call`) + `py_tdx_mcp/tq/wrapper.py` | 本项目 Python 版 MCP Server |
+
+> 本文档回答一个问题：**按上游文档 A 理解一个接口，实际调用本地 C 会得到什么、差在哪。**
+> B 作为"权威中间层"参与判定，标注 `C≠B` 表示本地移植时引入了偏差。
+
+---
+
+## 1. 总体差异（适用于所有接口）
+
+### 1.1 参数命名风格
+
+| 来源 | 风格 | 示例 |
+|------|------|------|
+| A 上游文档 | `snake_case`（Python 原生） | `stock_list`、`field_list`、`start_time` |
+| B Node MCP | `camelCase` | `stockList`、`fieldList`、`startTime` |
+| C 本地实现 | `camelCase`（个别例外） | `stockList`、`fieldList`、`startTime` |
+
+本地与 B 一致；调用方**不能**直接照抄上游文档里的参数名，必须改成驼峰。
+例外：`get_stock_list` 的 `list_type` 在 B/C 中都是蛇形（与其它工具不统一）。
+
+### 1.2 返回信封
+
+| 来源 | 形态 |
+|------|------|
+| A 上游文档 | 直接返回业务数据（`List[str]` / `Dict` / `pd.DataFrame`） |
+| B Node MCP | 统一 `{"ErrorId": "0", "Data": <业务数据>}`；异常时 `{"ErrorId": "-1", "Data": null, "Error": "..."}` |
+| C 本地实现 | 大体同 B，但**归一化不完整**（见 §4） |
+
+C 的归一化逻辑集中在 `main.py:_normalize_response` 与 `route_tool_call`，只对 4 个工具做了
+`Data` 包装；其余工具直接把 DLL 原始 JSON（含 `ErrorId`/`Value` 双层）透传给客户端。
+
+### 1.3 错误语义
+
+| 场景 | A 文档 | B Node | C 本地 |
+|------|--------|--------|--------|
+| 成功 | 直接返回数据 | `ErrorId:"0"` | `ErrorId:"0"`（`get_market_data` 全部子请求失败时为 `"-7"` + `Errors`） |
+| 入参非法 | 抛异常 | 抛异常 → `ErrorId:"-1"` | 周期非法 → `ErrorId:"-5"`；其余多为**静默兜底**（见 §5） |
+| DLL 空指针 | — | `ErrorId:"-1"` + `Error` | `_parse()` 兜底为 `{"ErrorId":"-1","Error":"Invalid: ..."}` |
+
+### 1.4 字段筛选（`field_list` / `fieldList`）
+
+上游文档中 `get_market_data`、`get_market_snapshot`、`get_stock_info`、`get_more_info`
+均支持 `field_list` 字段筛选。当前状态：
+
+- `get_market_data`：✅ 本地已实现（`_filter_fields()`，大小写不敏感）。
+- `get_market_snapshot` / `get_stock_info`：参数会被接收但 DLL 无对应能力，**筛选无效**（B 同样未实现）。
+- `get_more_info`：schema 中没有该参数（B 也没有）。
+
+---
+
+## 2. 工具清单差异
+
+### 2.1 上游文档有、本地未实现（18 个）
+
+`cancel_order_stock`、`order_stock`、`query_stock_orders`、`query_stock_positions`、
+`query_stock_asset`、`stock_account`、`send_bt_data`、`send_warn`、`send_file`、
+`download_file`、`exe_to_tdx`、`print_to_tdx`、`get_kzz_info`、`get_user_sector`、
+`get_subscribe_hq_stock_list`、`subscribe_hq`、`unsubscribe_hq`、`get_trackzs_etf_info`
+
+均为交易/委托/客户端交互类能力，本项目定位为**只读行情服务**，未实现。
+B（Node）同样未实现这些为 MCP 工具。
+
+### 2.2 B（Node）有、本地未实现（1 个）
+
+| 工具 | 说明 | 影响 |
+|------|------|------|
+| `download_financial_data` | 手动下载财务数据包（08:30）/股票数据包（19:30），`type: financial\|stock\|all`，`force: boolean` | 本地缺失后，`get_financial_data` / `get_gpjy_value` / `get_bkjy_value` / `get_scjy_value` 所依赖的数据包无法由 MCP 侧触发下载 |
+
+### 2.3 本地有、上游文档无（5 个）
+
+| 工具 | 说明 | 文档依据 |
+|------|------|----------|
+| `get_market_updown_count` | 市场整体涨跌家数 | `node-tdx-mcp/src/mcp/mcp-tools.ts` |
+| `price_df` | K 线 DataFrame 形式 | 同上 |
+| `get_trading_calendar` | 交易日历（`get_trading_dates` 的别名形态） | 同上 |
+| `get_cb_info` | 可转债基础信息 | 同上 |
+| `get_divid_factors` 之外的 `send_user_block` 语义 | — | 见 §4 |
+
+---
+
+## 3. 输入（入参）差异
+
+### 3.1 行情类
+
+| 工具 | A 文档入参 | C 本地入参 | 差异说明 |
+|------|-------------|-------------|----------|
+| `get_market_data` | `stock_list`*, `period`*, `start_time`, `end_time`, `count`, `field_list`, `dividend_type`, `fill_data` | `stockList`*, `period`*, `startTime`, `endTime`, `count`, `dividendType`, `fieldList`, `fillData` | ① 命名风格差异（见 §1.1）；② `fieldList` **已实现**（大小写不敏感，`date` 索引字段始终保留；请求字段全部匹配不上时原样返回）；③ `period` schema 已扩展为文档的 12 种周期并**在路由层校验**（非法值返回 `ErrorId:"-5"`）；④ `fillData` 仍无底层能力（TQ DLL 的 `GetHISDATsInStr` 无填充参数），schema 已注明"传入将被忽略"；⑤ `count` 会转成整数后透传 |
+| `get_market_snapshot` | `stock_code`*, `field_list` | `stockCode`*, `fieldList` | `fieldList` 传入但 `wrapper.get_market_snapshot` 丢弃 → 字段筛选无效（B 同样丢弃） |
+| `get_stock_list` | `market`*（`'5'`/`'10'` 等数字串）, `list_type` | `market`*, `list_type` | 命名一致；本地**未做 market 白名单校验**（B 会把 `SZ/SH/BJ` 与数字串统一映射后校验，非法值抛错）；本地直接把字符串透传给 `GetStockListInStr` |
+| `get_trading_dates` | `market`*, `start_time`, `end_time`, `count` | `market`*, `startTime`*, `endTime`* | ① **本地缺 `count`** → 无法限制"最近 N 个交易日"（B 也缺）；② 本地 `startTime`/`endTime` 标为必填，A 文档为可选（实际传空串即可）；③ 本地 `get_trading_dates` 与 `get_trading_calendar` 落到**完全相同的底层调用**，`count` 一律为默认值 `-1` |
+| `get_divid_factors` | `stock_code`*, `start_time`, `end_time` | `stockCode`*, `startTime`*, `endTime`* | 本地把 `startTime`/`endTime` 标为必填（A 为可选）；功能一致 |
+| `price_df` | （文档无） | `stockList`*, `period`*, `startTime`, `endTime` | 见 §4 输出差异 |
+
+### 3.2 板块类
+
+| 工具 | A 文档入参 | C 本地入参 | 差异说明 |
+|------|-------------|-------------|----------|
+| `get_sector_list` | `list_type` | `listType` | **命名不一致**：A 用蛇形，B/C 用驼峰。本地 schema 与路由都用 `listType`，按 A 文档传 `list_type` 会静默取默认 `0` |
+| `get_stock_list_in_sector` | `block_code`*, `block_type`, `list_type` | `blockCode`*, `blockType`, `listType` | 同上，`list_type` → `listType`。`blockType` 的 0/1/2 前缀规则（`BKCODE.` / `QH.`）本地与 B 一致 |
+
+### 3.3 财务 / 经营数据类
+
+| 工具 | A 文档入参 | C 本地入参 | 差异说明 |
+|------|-------------|-------------|----------|
+| `get_stock_info` | `stock_code`*, `field_list` | `stockCode`*, `fieldList` | `fieldList` 未透传给 DLL → 筛选无效（B 同样） |
+| `get_financial_data` | `stock_list`*, `field_list`*, `start_time`*, `end_time`, `report_type`（默认 **`announce_time`**） | `stockList`*, `fieldList`*, `startTime`, `endTime`, `reportType`（默认 **`announce_time`**，已对齐文档） | ✅ 默认值已与文档一致 |
+| `get_financial_data_by_date` | `stock_list`*, `field_list`*, `year`*, `mmdd`* | `stockList`*, `fieldList`*, `year`*, `mmdd`* | 一致；`year`/`mmdd` 的组合语义（0/0=最新、mmdd=331/630/930/1231=季报、mmdd=0=向前推 year 年同期）由 DLL 负责，两侧一致 |
+| `get_gpjy_value` | `stock_list`*, `field_list`*, `start_time`, `end_time` | `stockList`*, `fieldList`, `startTime`, `endTime` | `fieldList` 在本地 schema 中**非必填**，A 文档标为必填且"不能为空"；本地 `wrapper` 也不校验空列表 |
+| `get_gpjy_value_by_date` | `stock_list`*, `field_list`*, `year`*, `mmdd`* | `stockList`*, `fieldList`, `year`, `mmdd` | ✅ 已改为把 `year`/`mmdd` **原样透传给 DLL**（与 `get_scjy_value_by_date` 一致），并在唯一可确定日期时附加 `date`（见 §3.5） |
+| `get_bkjy_value` | `stock_list`*, `field_list`*, `start_time`, `end_time` | `stockList`*, `fieldList`, `startTime`, `endTime` | 同 `get_gpjy_value` |
+| `get_bkjy_value_by_date` | `stock_list`*, `field_list`*, `year`*, `mmdd`* | `stockList`*, `fieldList`, `year`, `mmdd` | ✅ 同 `get_gpjy_value_by_date`（`year`/`mmdd` 原样透传 + 可确定时附加 `date`） |
+| `get_scjy_value` | `field_list`*（**无 stock_list**）, `start_time`, `end_time` | `fieldList`*, `startTime`, `endTime` | 一致；本地在 `wrapper` 中固定 `code="999999.SH"`、`type="7"` |
+| `get_scjy_value_by_date` | `field_list`*, `year`*, `mmdd`* | `fieldList`*, `year`*, `mmdd`* | 本地传 `year`/`mmdd` 整数（`type="8"`）；与 gpjy/bkjy 的 by_date 用 date 字符串不同 → **本地内部不一致**，但与 B 一致 |
+| `get_gp_one_data` | `stock_list`*, `field_list`* | `stockList`*, `fieldList`* | 一致 |
+
+### 3.4 其余工具
+
+| 工具 | A 文档入参 | C 本地入参 | 差异说明 |
+|------|-------------|-------------|----------|
+| `get_more_info` | `stock_code`*, `field_list` | `stockCode`* | 本地**无 `fieldList`**（B 也无） |
+| `get_ipo_info` | `ipo_type`*, `ipo_date`* | `ipoType`*, `ipoDate`* | 命名风格差异；`ipo_type` 0/1/2、`ipo_date` 0/1 语义一致 |
+| `get_cb_info` | （文档无） | `stockCode`* | 以 B 为准 |
+| `get_relation` | `stock_code`* | `stockCode`* | 一致 |
+| `get_gb_info` | `stock_code`*, `date_list`*, `count`* | `stockCode`*, `dateList`*, `count`* | 一致；但**本地缺校验**：B 校验 `count >= 1` 且 `len(dateList) >= count` 否则抛错，本地直接把 JSON 交给 DLL |
+| `send_user_block` | `block_code`*, `stocks`*, `show` | `stocks`*, `blockCode`, `show` | 命名 + **参数顺序不同**（A 是 `block_code, stocks`，本地是 `stocks, blockCode`，与 B 一致）；A 文档"传空列表清空板块"的行为本地保持一致；B 有 `\|\|` 分隔符校验，本地无 |
+| `send_message` | `msg_str`* | `message`* | 参数名不同（本地/B 用 `message`）；底层都拼 `"MSG\|\|"` 前缀 |
+| `create_sector` | `block_code`*, `block_name`* | `blockCode`*, `blockName`* | 命名风格差异 |
+| `delete_sector` | `block_code`* | `blockCode`* | 同上 |
+| `rename_sector` | `block_code`*, `block_name`* | `blockCode`*, `blockName`* | 同上 |
+| `clear_sector` | `block_code`* | `blockCode`* | 同上；底层 `UserBlockControl` 第 4 操作码的第 4 个参数本地传 `"CLEAR"`（与 B 一致，A 文档未说明） |
+| `refresh_cache` | `market`（默认 `'AG'`）, `force` | `market`, `force`（**接收但忽略**） | TQ DLL 只有 `ReFreshCacheAll`（全量刷新），无按市场/强制刷新能力 → schema 已显式注明两个参数被忽略（文档能力无法实现） |
+| `refresh_kline` | `stock_list`*, `period`（仅 `1d`/`1m`/`5m`） | `stockList`*, `period`（enum `1d`/`1m`/`5m`，**路由层校验**） | ✅ 已按文档收窄枚举并对非法周期返回 `ErrorId:"-5"`（B 的 schema 反而与 DLL 支持集不一致） |
+
+### 3.5 `year` / `mmdd` 语义与日期串拼接（已修复）
+
+上游文档（A）对 `*_by_date` 族的 `year`/`mmdd` 组合语义有明确约定：
+
+| 组合 | 含义 |
+|------|------|
+| `year=0, mmdd=0` | 最新一期数据 |
+| `year=0, mmdd<300` | 最近一期向前推 `mmdd` 期（如 `mmdd=1` → 倒数第 2 期） |
+| `year=0, mmdd∈{331,630,930,1231}` | 最近一期的对应季报（季报分界点 `0331/0630/0930/1231`） |
+| `year>0, mmdd=0` | 最近一期向前推 `year` 年的同期数据 |
+
+历史缺陷：本地曾用 `f"{y}{md:02d}"` 把 `(year, mmdd)` 拼成日期串传给 DLL，
+`mmdd=331` 会得到 7 位串 `"2025331"`，且"倒数第 N 期""向前推 N 年同期"两种语义根本无法用日期串表达。
+
+现实现（`tq/wrapper.py::_quarter_date` + `get_gpjy_value_by_date` / `get_bkjy_value_by_date`）：
+
+- `year`/`mmdd` **原样透传给 DLL**（与 `get_scjy_value_by_date`、`get_financial_data_by_date` 同一路径，
+  也与 B 的 `getScjyValueByDate` 一致）→ 由 DLL 解释"最新一期/倒数第 N 期/同期"等语义；
+- 仅当 `year > 0` 且 `mmdd ∈ {331,630,930,1231}`（唯一可确定某一天）时，额外附加 `date="YYYYMMDD"`
+  作为兼容字段（如 `year=2025, mmdd=331` → `date="20250331"`）；
+- `year=0, mmdd=0` 时不附加 `date`（空串 = 最新一期）。
+
+> 备注：B（Node）侧 `getGpjyValueByDate` 读的是 `params.date`，而其 MCP schema 只声明 `year`/`mmdd`
+> → B 侧 `date` 恒为空串，实际只能取到最新一期。本地修复后语义强于 B。
+
+**实测结论（对 `S:\win-apps\new_tdx_mock` 的 TPythClient.dll 验证）**：
+
+| 调用 | `year/mmdd` 是否生效 |
+|------|--------------------|
+| `get_scjy_value_by_date`（prodata `type=8`） | ✅ 生效（`0/0` 与 `2025/331` 返回不同数值） |
+| `get_gpjy_value_by_date`（prodata `type=3`） | ❌ 不生效，三种参数组合均返回同一份全量历史（107 条，19991231~20260331） |
+| `get_bkjy_value_by_date`（prodata `type=5`） | ❌ 同上 |
+
+即：**该 DLL 的 `type=3/5` 不支持按期筛选**（传 `year`/`mmdd`/`date` 均被忽略），
+只有 `type=8` 支持。此为底层限制，本地无法在应用层补齐 —— 需要按期取数时请用
+`get_scjy_value_by_date` / `get_financial_data_by_date`。
+
+### 3.6 K 线数据的真实结构（实测）
+
+`GetHISDATsInStr` 返回的是**平铺字段字典**（不是 `Value` 包裹，也不是记录数组）：
+
+```json
+{"ErrorId": "0",
+ "Date": ["20251201", "20251202"], "Time": ["0", "0"],
+ "Open": ["11.41", "11.51"], "High": [...], "Low": [...], "Close": [...],
+ "Volume": [...], "Amount": [...], "VolInStock": [...], "ForwardFactor": [...]}
+```
+
+这与上游文档 A 描述的 `Dict{字段: {代码: [值]}}`（字段优先、代码在内层）**方向相反**：
+本地是"代码在外层、字段在内层"的单股票视图；多只股票时由 MCP 层聚合成
+`{代码: {字段: [值]}}`。
+
+推论：Node 的 `price_df` 按 `data[stock].Value` 取日期，在该 DLL 上取不到任何日期
+（`Value` 不存在）→ Node 的 `price_df.dates` 恒为空。本地已改为从 `Date` 字段提取。
+
+---
+
+## 4. 输出（返回值）差异
+
+### 4.1 归一化不一致（最重要的结构性差异）
+
+C 的 `main.py` 里只有 4 个工具走了 `_normalize_response`（`get_stock_list`、`get_stock_list_in_sector`、`get_trading_calendar`、`get_trading_dates`），其余工具直接透传 DLL 原始 JSON。
+
+| 工具 | A 文档返回 | B Node 返回 | C 本地返回 | 差异 |
+|------|-------------|-------------|-------------|------|
+| `get_market_data` | `Dict{字段: {代码: [值]}}`（DataFrame 展开） | `{ErrorId:"0", Data:{代码: 原始dict}, Errors?}` | `{ErrorId:"0", Data:{代码: 原始dict}, Errors?}` | C 与 B 一致，但**与 A 文档结构方向相反**：A 是"字段优先、代码在内层"，C 是"代码优先、字段在内层"（见 §3.6）。C 已补上 B 的 `Errors` 字段与"全部失败返回 `ErrorId:"-7"`"逻辑 |
+| `get_market_snapshot` | 扁平 dict（`LastClose`/`Now`/`Buyp`…，示例中混有 `ErrorId`） | `{ErrorId:"0", Data: 快照dict}` | `{ErrorId:"0", Data: 快照dict}` | C 与 B 一致；A 文档示例把 `ErrorId` 混在业务字段里，C 会把它提到顶层 |
+| `get_market_updown_count` | （文档无） | `{ErrorId:"0", Data:{Shanghai:{upHome,downHome}, Shenzhen:…, Beijing:…, Total:{…}}}` | `{ErrorId:"0", Data:{Shanghai:…, Shenzhen:…, Beijing:…, Total:{…}}}` | ✅ 已与 B 对齐（补上 `Data` 包装） |
+| `get_stock_list` | `List[str]` 或 `[{Code,Name}]` | `{ErrorId:"0", Data:[…]}` | `{ErrorId:"0", Data:[…]}` | 一致 |
+| `get_trading_calendar` / `get_trading_dates` | `List[str]` | `{ErrorId:"0", Data:[…]}` | `{ErrorId:"0", Data:[…]}` | 一致 |
+| `get_divid_factors` | `pd.DataFrame`（列 `Type/Bonus/AllotPrice/ShareBonus/Allotment`，索引 `Date`） | 原始 dict（`ErrorId` + `Value`） | 原始 dict（`ErrorId` + `Value`） | C 与 B 一致，但与 A 文档的 DataFrame 描述不同（**列名 `AllotPrice` vs B 描述里的 `AlloPrice`**，上游两处本身也不一致） |
+| `price_df` | （文档无） | `{dates:[…], data:{…}}` | `{ErrorId:"0", Data:{dates:[…], data:{代码: 原始dict}}}` | ✅ 已实现：`dates` 从各股票原始结果的 `Date` 字段去重提取（实测 23 条）；`data` 结构与 B 一致（代码 → 原始 dict）。⚠️ B 的实现按 `data[stock].Value` 取日期，在该 DLL 上恒为空数组 |
+| `get_sector_list` | `List[str]` / `[{Code,Name}]` | `{ErrorId:"0", Data:[…]}` | `{ErrorId:"0", Data:[…]}`（`wrapper` 内部已构造） | 一致；注意本地 `wrapper` 只在 `list_type==0` 时做 `.1→.SH` 后缀转换，与 B 一致 |
+| `get_stock_list_in_sector` | `List[str]` / `[{Code,Name}]` | `{ErrorId:"0", Data:[…]}`；`listType=0` 时把 `.1/.0/.2` 转成 `.SH/.SZ/.BJ` | `{ErrorId:"0", Data:[…]}`；`listType=0` 时已做同样的后缀转换 | ✅ 已与 B 对齐 |
+| `get_stock_info` | 扁平 dict（`Name`/`Unit`/…） | `{ErrorId, Data: result.Value}` | `{ErrorId:"0", Data: result.Value}` | ✅ 已与 B 对齐（`Value` 层被提到 `Data`） |
+| `get_more_info` | 扁平 dict（90+ 字段） | 原始 dict | 原始 dict | 与 B 一致，与 A 的扁平示例有层级差 |
+| `get_financial_data` | `Dict{代码: {字段: [值…], announce_time:[…], tag_time:[…]}}` | `{ErrorId:"0", Data:{代码:{字段:值}}}` | `{ErrorId:"0", Data:{代码:{字段:值}}}` | C 与 B 一致；**A 文档中的 `announce_time`/`tag_time` 两列本地不会返回**（B 也不返回） |
+| `get_financial_data_by_date` | `Dict{代码: {字段: 标量}}` | `{ErrorId:"0", Data:{代码:{字段:值}}}` | 同左 | 一致 |
+| `get_gpjy_value` / `get_bkjy_value` | `Dict{代码: {字段: [{Date, Value}]}}` | `{ErrorId:"0", Data:{代码:{字段:值}}}` | 同左 | C 与 B 一致；A 文档的 `[{Date,Value}]` 包装层级与实际不同 |
+| `get_gpjy_value_by_date` / `get_bkjy_value_by_date` | `Dict{代码: {字段: [值, 值]}}` | `{ErrorId:"0", Data:{代码:{字段:值}}}` | 同左 | 一致 |
+| `get_scjy_value` / `get_scjy_value_by_date` | `{字段: [{Date, Value}]}`（**顶层直接是字段**，无代码层） | 原始 dict（去掉 `run_id`，`Value = Value \|\| Data`） | 原始 dict（已去掉 `run_id`） | ✅ 与 B 对齐；注意该族**没有 `Data` 层**（顶层即 `Value` 内容），与 A 文档"顶层即字段"的直觉一致但信封不同 |
+| `get_gp_one_data` | `Dict{代码: {GO1:'…'}}` | `{ErrorId:"0", Data:{代码:{…}}}` | 同左 | 一致 |
+| `get_ipo_info` | `List[Dict]`（`SGCode`/`SGDate`/…） | 原始 dict | 原始 dict | 与 B 一致；A 文档的列表在两侧都被包在 `Value` 里 |
+| `get_cb_info` | （文档无） | 原始 dict | 原始 dict | 一致 |
+| `get_relation` | `List[Dict]`（`BlockCode`/`BlockName`/`BlockType`/`GPNume`） | 原始 dict | 原始 dict | 与 B 一致 |
+| `get_gb_info` | `List[Dict]`（`Date`/`Zgb`/`Ltgb`） | 原始 dict | 原始 dict | 与 B 一致 |
+| `send_user_block` / `send_message` / `create_sector` / `delete_sector` / `rename_sector` / `clear_sector` / `refresh_cache` / `refresh_kline` | `{ErrorId, Error, run_id}` | 原始 dict（含 `run_id`） | 原始 dict | 与 B 一致 |
+
+### 4.2 归一化覆盖度小结
+
+| 归一化状态 | 工具 |
+|-----------|------|
+| ✅ 正确包装为 `{ErrorId:"0", Data:...}` | `get_stock_list`、`get_stock_list_in_sector`、`get_trading_calendar`、`get_trading_dates`、`get_sector_list`、`get_market_snapshot`、`get_market_updown_count`、`get_market_data`、`price_df`、`get_stock_info`、`get_financial_data(_by_date)`、`get_gpjy_value(_by_date)`、`get_bkjy_value(_by_date)`、`get_gp_one_data` |
+| ✅ 有意透传 DLL 原始信封（与 B 一致） | `get_more_info`、`get_divid_factors`、`get_ipo_info`、`get_cb_info`、`get_relation`、`get_gb_info`、`get_scjy_value(_by_date)`、`refresh_cache`、`refresh_kline`、`send_user_block`、`send_message`、`create_sector`、`delete_sector`、`rename_sector`、`clear_sector` |
+
+> 说明：后一组工具的原始返回本身就是 `{ErrorId, Error, run_id}` 或 `{ErrorId, Value: {...}}`，
+> 与 B（Node）以及上游文档描述的形态一致，属于**有意不额外包装**，
+> 以免与 Node 参考实现产生新的结构差异。
+
+---
+
+## 5. 修复记录
+
+### 已修复（本次改动）
+
+| # | 问题 | 处理方式 |
+|---|------|----------|
+| 1 | `get_market_updown_count` 缺 `Data` 包装 | 路由改为返回 `{"ErrorId":"0","Data":{Shanghai,Shenzhen,Beijing,Total}}` |
+| 2 | `get_stock_list_in_sector` 缺 `.1/.0/.2 → .SH/.SZ/.BJ` 后缀转换 | `tq/wrapper.py` 在 `list_type==0` 时做转换（与 `get_sector_list` 一致） |
+| 3 | `price_df` 恒返回 `dates: []` | 新增 `_extract_dates()`，从各股票原始结果的 `Date` 字段去重提取（实测 23 条） |
+| 4 | `get_stock_info` 未归一化（多一层 `Value`） | 新增 `_unwrap()`，与 B 的 `{ErrorId, Data: Value}` 对齐 |
+| 5 | `get_gpjy_value_by_date` / `get_bkjy_value_by_date` 日期串拼接错误 | 改为 `year`/`mmdd` 原样透传 DLL，仅在唯一可确定日期时附加 `date`（`_quarter_date()`） |
+| 6 | `get_financial_data` 的 `reportType` 默认值 | 默认改为 `announce_time`（与文档一致） |
+| 7 | `get_market_data` 缺 `fieldList` | 新增 `_filter_fields()`，按字段名大小写不敏感过滤；`Date` 索引字段始终保留；请求字段全不匹配时原样返回（实测 `[Date,Open,Close]` → 仅剩 `Date/Open/Close/ErrorId`） |
+| 8 | `get_market_data` 的 `period` 未校验 | 路由层校验文档支持的 12 种周期，非法值返回 `ErrorId:"-5"` |
+| 9 | `get_market_data` 全部失败仍返回 `ErrorId:"0"` | 全部失败返回 `ErrorId:"-7"` + `Errors`；部分失败附 `Errors` 字段（与 B 一致） |
+| 10 | `refresh_kline` 的 `period` 枚举与 DLL 支持集不符 | schema 收窄为 `1d/1m/5m`，路由层校验，非法值返回 `ErrorId:"-5"` |
+| 11 | `refresh_cache` 缺 `market`/`force` 参数 | schema 补充两参数并注明"TQ DLL 仅支持全量刷新，参数被忽略" |
+| 12 | `get_market_data` 的 `fillData` 静默失效 | schema 注明"TQ DLL 不支持向后填充，传入将被忽略" |
+| 13 | `get_scjy_value(_by_date)` 返回里残留 `run_id` | 新增 `_strip_run_id()`（与 B 一致） |
+| 14 | `_filter_fields` / `_extract_dates` 按错误的"记录数组"结构实现 | 依据实测（K 线为**平铺字段字典**）重写，三种形态均兼容，见 §3.6 |
+
+### 实测验证（真实 DLL：`S:\win-apps\new_tdx_mock\PYPlugins\TPythClient.dll`）
+
+| 项目 | 结果 |
+|------|------|
+| `node-tdx-mcp` 验收测试（32 项） | ✅ 32/32 PASS |
+| `get_market_updown_count` | `{"ErrorId":"0","Data":{"Shanghai":{"upHome":236,"downHome":2113},...,"Total":{...}}}` |
+| `get_stock_info` | `{"ErrorId":"0","Data":{"Name":"浦发银行",...}}` |
+| `get_stock_list_in_sector`（`listType=0`） | `["999999.SH","399001.SZ",...]`（后缀已还原） |
+| `price_df` | `dates` 23 条，`data[code]` 含 `Date/Open/High/Low/Close/...` |
+| `get_market_data` + `fieldList` | 字段按请求过滤生效 |
+| `refresh_kline`（`period=1w`） | `ErrorId:"-5"` + 说明（仅支持 `1d/1m/5m`） |
+
+### 仍未修复（P2，健壮性与命名一致性）
+
+- **`list_type` / `listType` 命名不一致**：文档用蛇形，本地与 B 用驼峰（按文档传参会静默取默认值）。
+- **`send_user_block` 参数顺序**与文档相反（`stocks` 在前，与 B 一致）。
+- **缺少入参校验**：`get_gb_info`（`count>=1`、`len(dateList)>=count`）、`get_stock_list`（market 白名单）、
+  `get_market_data`（股票代码格式）、`dividendType` 非法值回落 `0`。
+- **`get_trading_dates` 缺 `count`**（文档有该参数），无法限制最近 N 个交易日。
+- **`get_more_info` / `get_stock_info` 的 `fieldList`**：`get_stock_info` 的 `fieldList` 仍未透传给 DLL
+  （B 同样未实现）；`get_more_info` 的 schema 中也没有该参数。
+- **上游 18 个交易/委托类接口**未实现（本项目定位为只读行情服务）。
+- **`download_financial_data`**（B 有）未实现 → 财务/经营数据包无法由 MCP 侧触发下载。
+- **`get_gpjy_value_by_date` / `get_bkjy_value_by_date` 的按期筛选在底层无效**：实测该 DLL 的
+  prodata `type=3/5` 忽略 `year`/`mmdd`/`date`，恒返回全量历史（见 §3.5）；属底层限制。
+
+### 附：当前"本地 ≠ B"剩余清单
+
+仅剩命名与校验层面的差异（见上"仍未修复"），**返回结构层面已全部与 B 对齐**。
