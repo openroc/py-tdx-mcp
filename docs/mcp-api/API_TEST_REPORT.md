@@ -1,0 +1,123 @@
+# MCP 接口与上游文档的一致性核对报告
+
+> 生成方式：`tests/test_mcp_api_docs.py`（数据驱动，规格在 `tests/mcp_api_specs.py`）
+> 运行：`python -m pytest tests/test_mcp_api_docs.py -v -s`
+> 服务地址：环境变量 `TDX_MCP_URL`（默认 `http://localhost:3100`），服务不可达时整组跳过。
+>
+> 本轮实测环境：Python 3.11 / py-tdx-mcp（生产实例 pid 4204，端口 3100）/ TdxW 客户端未重启。
+
+## 核对什么
+
+上游 `docs/mcp-api/*.md` 描述的是 **tqcenter 底层 Python API**（snake_case 入参、直接返回值），
+不是 MCP 工具契约。本轮以文档为**事实基准**，逐个接口核对三件事：
+
+| 核对项 | 方法 |
+|--------|------|
+| **入参** | 文档 `## 参数` 表 → 驼峰映射 → 与 `tools/list` 公布的 `inputSchema` 比对（参数名 + 必填性） |
+| **出参** | 实调接口 → 文档 `## 返回值` 表（或 `## 返回示例`）里的字段必须出现在响应中（位置按接口族区分） |
+| **覆盖** | 47 篇文档每篇都要有用例；README 标 ❌ 的 18 个接口必须**没有**暴露成 MCP 工具；每个暴露出来的工具都要有用例 |
+
+已知偏差写在 `tests/mcp_api_specs.py` 的 `known_*` 里，用例断言"实际偏差 == 已知偏差"，
+**出现新偏差即失败**（等于给文档/实现的一致性上了回归锁）。
+
+## 总览
+
+```
+106 passed, 6 skipped
+```
+
+| 分类 | 数量 | 说明 |
+|------|------|------|
+| ✅ 入参出参都与文档一致 | 19 | 见下表 |
+| ⚠️ 入参有已知偏差 | 8 | 全部记录在 `known_absent_params` / `known_required_diff` |
+| ⚠️ 出参有已知偏差 | 5 类 | 见「偏差清单」 |
+| ❌ 文档标注未实现 | 18 | 未暴露成 MCP 工具（符合预期） |
+| ⏭️ 跳过实调 | 6 | `refresh_cache`（会让 worker 崩）+ 5 个有副作用的板块接口 |
+
+## 一致（入参出参全部命中）
+
+| 接口 | 文档字段 | 实测 |
+|------|----------|------|
+| `get_stock_info` | 11 | 全部命中（DLL 另多返回 52 个文档未列的字段） |
+| `get_market_snapshot` | 15 | 全部命中（另多 11 个） |
+| `get_market_data` | 10 | 全部命中 |
+| `get_stock_list` | Code/Name | 全部命中 |
+| `get_stock_list_in_sector` | Code/Name | 全部命中 |
+| `get_trading_dates` | `List[str]` | 返回 `20251201` 等 8 位日期串 |
+| `get_financial_data` | 7 | 全部命中（含 `announce_time`/`tag_time`） |
+| `get_financial_data_by_date` | 5 | 全部命中 |
+| `get_gpjy_value` | GP3 | 命中（另多 4 个 GP 字段） |
+| `get_gpjy_value_by_date` | GP1–GP5 | 全部命中 |
+| `get_bkjy_value` | BK5/BK6/BK9 | 全部命中 |
+| `get_bkjy_value_by_date` | BK9–BK13 | 全部命中 |
+| `get_scjy_value` | SC1/SC3/SC4/SC5 | 全部命中 |
+| `get_scjy_value_by_date` | SC6–SC10 | 全部命中 |
+| `get_gp_one_data` | GO1–GO5 | 全部命中 |
+| `get_relation` | 4 | 全部命中 |
+| `get_gb_info` | 3 | 全部命中 |
+| `send_message` | 文档无返回值表 | 返回标准信封 |
+
+本地独有工具（上游无文档）同样可用：`get_market_updown_count`、`price_df`、
+`get_trading_calendar`、`get_cb_info`。
+
+## 偏差清单
+
+### 入参（8 个接口）
+
+| 接口 | 偏差 |
+|------|------|
+| `get_trading_dates` | 文档有 `count`，schema 没有；`start_time`/`end_time` 文档可选、MCP 标为必填 |
+| `get_more_info` | 文档有 `field_list`，schema 没有（COMPARISON §3.4） |
+| `get_financial_data` | `start_time` 文档必填、MCP 标为可选 |
+| `get_gpjy_value` / `get_bkjy_value` | `field_list` 文档必填、MCP 标为可选 |
+| `get_stock_list_in_sector` | `list_type` 文档必填、MCP 标为可选 |
+| `send_user_block` | `block_code` 文档必填、MCP 只把 `stocks` 标为必填 |
+| `refresh_cache` | `market`/`force` 文档标必填、MCP 标为可选 |
+
+> 除 `get_stock_list` 的 `list_type`（保持蛇形）、`send_message` 的 `msg_str → message`，
+> 以及 `get_sector_list`/`get_stock_list_in_sector` 的 `list_type → listType` 这几个
+> 已知例外外，其余 snake_case 参数都按驼峰映射。
+
+### 出参（5 类）
+
+| 接口 | 文档声明 | 实测 |
+|------|----------|------|
+| `get_divid_factors` | `Type`/`Bonus`/`AllotPrice`/`ShareBonus`/`Allotment` | 只有 `Type`；实际是扁平 dict（`Date`/`Type`/`Value` 三个数组），**4 个字段不存在** |
+| `get_ipo_info` | `SGCode`/`SGDate`/`SGPrice`/`MaxSG`/`PE_Issue`/`code`/`name`/`setcode` | 大写字段都在，但 `code`/`name`/`setcode` 实际是 `Code`/`Name`/`SetCode`（**大小写不符**） |
+| `create_sector`/`rename_sector`/`clear_sector`/`delete_sector`/`send_user_block`/`refresh_cache`/`refresh_kline` | `ErrorId`/`Error`/`run_id` | `Error` 字段不存在，实际是 `Msg` |
+| `get_sector_list` | 等价 `get_stock_list('10')`（全部板块代码） | 调的是 `GetBlockListInStr`（客户端**自建板块**列表），当前客户端该列表为空 → 返回 `[]`（与 Node 实现一致，非本地 bug） |
+
+### 结构性差异（不算失败，但调用方要知道）
+
+- `get_market_data` 方向与文档相反：文档 `{字段: {代码: [值]}}`，本地 `{代码: {字段: [值]}}`（COMPARISON §3.6）。
+- `get_more_info`、`get_scjy_value(_by_date)` 比文档多一层 `Value`（与 Node 一致）。
+- 多个接口的 DLL 返回字段比文档多（`get_stock_info` 多 52 个、`get_more_info` 多 6 个），文档只列了主要字段。
+
+## 未实现（18 个，README 标 ❌）
+
+`cancel_order_stock`、`order_stock`、`query_stock_orders`、`query_stock_positions`、
+`query_stock_asset`、`stock_account`、`send_bt_data`、`send_warn`、`send_file`、
+`download_file`、`exe_to_tdx`、`print_to_tdx`、`get_kzz_info`、`get_user_sector`、
+`get_subscribe_hq_stock_list`、`subscribe_hq`、`unsubscribe_hq`、`get_trackzs_etf_info`
+
+用例断言这些接口**没有**出现在 `tools/list` 里（防止交易类接口被误暴露）。
+
+## 跳过的实调（6 个）
+
+| 接口 | 原因 |
+|------|------|
+| `refresh_cache` | **TQ DLL 的 `ReFreshCacheAll` 会让 worker 进程访问违例退出**（实测 `exitcode=3221225477`），或把调用挂死到 30s 超时（`Task refresh_cache timeout`）。池能自愈（补 worker、在途请求返回"已退出，任务中断"），但不能作为常规用例 |
+| `create_sector`/`rename_sector`/`clear_sector`/`delete_sector`/`send_user_block` | 有副作用（改客户端自建板块），由 `test_sector_lifecycle` 统一覆盖：建板块 → 写入 → 查成份股 → 改名 → 清空 → 删除，结束删除自建板块不留残留 |
+
+## 复现
+
+```bash
+# 起服务（生产实例请用 scripts\start_tdx_mcp.cmd，不要在测试里重启 TdxW.exe）
+python -m py_tdx_mcp.main --port 3100
+
+# 跑一致性核对
+python -m pytest tests/test_mcp_api_docs.py -v -s
+
+# 只看汇总表
+python -m pytest tests/test_mcp_api_docs.py -q -s
+```

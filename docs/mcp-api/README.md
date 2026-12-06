@@ -79,6 +79,8 @@
 | `download_financial_data` | 数据包下载（**本地未实现**） | node `mcp-tools.ts` |
 
 > 详细的输入/输出差异、以及本轮 P0/P1 修复记录见 [`COMPARISON.md`](./COMPARISON.md)。
+> 每个接口与本文档的**实测一致性结果**（入参/出参逐项核对）见
+> [`API_TEST_REPORT.md`](./API_TEST_REPORT.md)，用例在 `tests/test_mcp_api_docs.py`。
 
 ## 相关文档
 

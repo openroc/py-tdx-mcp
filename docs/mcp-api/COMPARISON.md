@@ -290,3 +290,23 @@ C 的 `main.py` 里只有 4 个工具走了 `_normalize_response`（`get_stock_l
 ### 附：当前"本地 ≠ B"剩余清单
 
 仅剩命名与校验层面的差异（见上"仍未修复"），**返回结构层面已全部与 B 对齐**。
+
+## 6. 文档一致性核对（2026-12-06）
+
+新增 `tests/test_mcp_api_docs.py` + `tests/mcp_api_specs.py`：以本目录 47 篇文档为基准，
+逐个接口核对 **入参**（参数名 + 必填性）与 **出参**（返回值字段），并断言"实际偏差 == 已知偏差"
+（防止实现或文档漂移）。完整结果见 [`API_TEST_REPORT.md`](./API_TEST_REPORT.md)。
+
+本轮核对**新发现**（此前未记录）：
+
+| # | 问题 | 说明 |
+|---|------|------|
+| 1 | **`refresh_cache` 会让 worker 进程崩溃** | TQ DLL 的 `ReFreshCacheAll` 实测 `exitcode=3221225477`（访问违例）或把调用挂死到 30s 超时；池可自愈（补 worker、在途请求返回"已退出，任务中断"），但该接口不能常规调用 |
+| 2 | **`get_sector_list` 语义与文档不符** | 文档写"等价 `get_stock_list('10')`（全部板块代码）"，实现调的是 `GetBlockListInStr`（客户端自建板块列表），当前客户端该列表为空 → 返回 `[]`；**与 B 一致**，非本地 bug |
+| 3 | **板块/刷新类接口的返回字段是 `Msg` 而不是 `Error`** | 文档的 `## 返回值` 表声明 `ErrorId`/`Error`/`run_id`，实测为 `ErrorId`/`Msg`/`run_id` |
+| 4 | **`get_ipo_info` 字段大小写不符** | 文档写小写 `code`/`name`/`setcode`，实测为大写 `Code`/`Name`/`SetCode` |
+| 5 | **`get_divid_factors` 缺 4 个文档字段** | 文档声明 `Bonus`/`AllotPrice`/`ShareBonus`/`Allotment`，实测扁平 dict 只有 `Date`/`Type`/`Value` 三个数组 |
+
+> 上表第 3–5 项属**文档与实现**的差异（实现与 B 对齐），不打算改实现；
+> 第 1 项属 **DLL 缺陷**，需要上游修复。
+
