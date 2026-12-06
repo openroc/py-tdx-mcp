@@ -211,34 +211,26 @@ SPECS: dict[str, Spec] = {
     ),
     "get_sector_list": _s(
         "get_sector_list", "get_sector_list", {"listType": 1}, "data_item", ["Code", "Name"],
-        known_missing=["Code", "Name"],
-        empty_ok=True,
-        note="偏差：文档说本接口等价于 get_stock_list('10')（全部板块代码），"
-             "本地实现调的是 GetBlockListInStr（客户端自建板块列表），"
-             "当前客户端该列表为空 → 返回 []；与 Node 实现一致，非本地 bug",
+        note="按文档语义实现：等价 get_stock_list('10')（全部 A 股板块代码）",
     ),
     "get_stock_list_in_sector": _s(
         "get_stock_list_in_sector", "get_stock_list_in_sector",
         {"blockCode": "880081.SH", "blockType": 0, "listType": 1}, "data_item", ["Code", "Name"],
-        known_required_diff=["list_type"],
         note="文档说 block_code 只支持自定义板块或 15 板块指数；实测 880081.SH 可用",
     ),
     "get_trading_dates": _s(
         "get_trading_dates", "get_trading_dates",
-        {"market": "SH", "startTime": "20251201", "endTime": "20251231"}, "data_item_str", [],
-        known_absent_params=["count"],
-        known_required_diff=["start_time", "end_time"],
-        note="文档有 count 参数，MCP schema 没有（COMPARISON §3.1）",
+        {"market": "SH", "startTime": "20251201", "endTime": "20251231", "count": 10},
+        "data_item_str", [],
+        note="文档有 count 参数（返回最近的 count 个交易日），MCP 层已补上并透传给 DLL",
     ),
     # ---------------- 经营 / 财务 ----------------
     "get_divid_factors": _s(
         "get_divid_factors", "get_divid_factors",
         {"stockCode": "600519.SH", "startTime": "20240101", "endTime": "20261231"}, "top",
         ["Type", "Bonus", "AllotPrice", "ShareBonus", "Allotment"],
-        known_missing=["Bonus", "AllotPrice", "ShareBonus", "Allotment"],
-        known_extra=["Date", "Value"],
-        known_required_diff=["start_time", "end_time"],
-        note="文档是 DataFrame 列，本地是扁平 dict（Type 数组 + Value 数组）",
+        known_extra=["Date", "ErrorId"],
+        note="DLL 的 Value 数组已按文档拆成 Bonus/AllotPrice/ShareBonus/Allotment 四列",
     ),
     "get_more_info": _s(
         "get_more_info", "get_more_info", {"stockCode": "688318.SH"}, "value",
@@ -255,7 +247,6 @@ SPECS: dict[str, Spec] = {
          "Yield", "KfEarnMoney", "RDInputFee", "CashZJ", "PreReceiveZJ", "OtherQYJzc",
          "StaffNum", "RecentReleaseDate", "RecentDZDate", "ReportDate", "ZTDate_Recent",
          "DTDate_Recent", "TopDate_Recent", "StopJYDate_Recent"],
-        known_absent_params=["fieldList"],
         note="文档是扁平 dict，MCP 层多一层 Value（COMPARISON §4.1，与 Node 一致）",
     ),
     "get_financial_data": _s(
@@ -263,8 +254,7 @@ SPECS: dict[str, Spec] = {
         {"stockList": ["600519.SH"], "fieldList": ["FN193", "FN194", "FN195", "FN196", "FN197"],
          "startTime": "20240101", "endTime": "20261231"}, "data_code",
         ["FN193", "FN194", "FN195", "FN196", "FN197", "announce_time", "tag_time"],
-        known_required_diff=["start_time"],
-        note="文档 start_time 必填，本地 schema 标为可选（COMPARISON §3.2）",
+        note="文档 start_time 必填，MCP schema 已与之对齐",
     ),
     "get_financial_data_by_date": _s(
         "get_financial_data_by_date", "get_financial_data_by_date",
@@ -277,7 +267,6 @@ SPECS: dict[str, Spec] = {
         "get_gpjy_value", "get_gpjy_value",
         {"stockList": ["688318.SH"], "fieldList": ["GP1", "GP2", "GP3", "GP4", "GP5"]},
         "data_code", ["GP3"],
-        known_required_diff=["field_list"],
         note="文档是 {字段: [{Date, Value}]}，本地是 {字段: [值]}（COMPARISON §4.1）",
     ),
     "get_gpjy_value_by_date": _s(
@@ -291,7 +280,6 @@ SPECS: dict[str, Spec] = {
         "get_bkjy_value", "get_bkjy_value",
         {"stockList": ["880660.SH"], "fieldList": ["BK5", "BK6", "BK9"]}, "data_code",
         ["BK5", "BK6", "BK9"],
-        known_required_diff=["field_list"],
     ),
     "get_bkjy_value_by_date": _s(
         "get_bkjy_value_by_date", "get_bkjy_value_by_date",
@@ -318,9 +306,7 @@ SPECS: dict[str, Spec] = {
     "get_ipo_info": _s(
         "get_ipo_info", "get_ipo_info", {"ipoType": 0, "ipoDate": 1}, "value_item",
         ["SGCode", "SGDate", "SGPrice", "MaxSG", "PE_Issue", "code", "name", "setcode"],
-        known_missing=["code", "name", "setcode"],
-        known_extra=["Code", "Name", "SetCode"],
-        note="文档写小写 code/name/setcode，实测是大写 Code/Name/SetCode",
+        note="字段名按文档用小写 code/name/setcode",
     ),
     "get_relation": _s(
         "get_relation", "get_relation", {"stockCode": "688318.SH"}, "value_item",
@@ -336,53 +322,44 @@ SPECS: dict[str, Spec] = {
     "create_sector": _s(
         "create_sector", "create_sector", {"blockCode": "ZZAPITEST", "blockName": "ZZ接口自检"},
         "top", ["ErrorId", "Error", "run_id"],
-        known_missing=["Error"], known_extra=["Msg"],
         skip="有副作用，由 test_sector_lifecycle 统一覆盖",
-        note="文档返回 Error 字段，实际是 Msg",
     ),
     "rename_sector": _s(
         "rename_sector", "rename_sector", {"blockCode": "ZZAPITEST", "blockName": "ZZ接口自检2"},
         "top", ["ErrorId", "Error", "run_id"],
-        known_missing=["Error"], known_extra=["Msg"],
         skip="有副作用，由 test_sector_lifecycle 统一覆盖",
     ),
     "clear_sector": _s(
         "clear_sector", "clear_sector", {"blockCode": "ZZAPITEST"}, "top",
         ["ErrorId", "Error", "run_id"],
-        known_missing=["Error"], known_extra=["Msg"],
         skip="有副作用，由 test_sector_lifecycle 统一覆盖",
     ),
     "delete_sector": _s(
         "delete_sector", "delete_sector", {"blockCode": "ZZAPITEST"}, "top",
         ["ErrorId", "Error", "run_id"],
-        known_missing=["Error"], known_extra=["Msg"],
         skip="有副作用，由 test_sector_lifecycle 统一覆盖",
     ),
     "send_user_block": _s(
         "send_user_block", "send_user_block",
         {"blockCode": "ZZAPITEST", "stocks": ["600519.SH"], "show": False}, "top",
         ["ErrorId", "Error", "run_id"],
-        known_missing=["Error"], known_extra=["Msg"],
-        known_required_diff=["block_code"],
         skip="有副作用，由 test_sector_lifecycle 统一覆盖",
         note="文档参数顺序是 (block_code, stocks)，MCP 是 (stocks, blockCode)（与 Node 一致）",
     ),
     "send_message": _s(
         "send_message", "send_message", {"message": "py-tdx-mcp 接口自检"}, "envelope", [],
-        known_extra=["ErrorId", "Msg", "run_id"],
+        known_extra=["ErrorId", "Error", "run_id"],
         note="文档没有返回值表；只在客户端弹一条消息",
     ),
     "refresh_cache": _s(
-        "refresh_cache", "refresh_cache", {}, "top", ["ErrorId", "Error", "run_id"],
-        known_missing=["Error"], known_extra=["Msg"],
-        known_required_diff=["market", "force"],
-        skip="TQ DLL 的 ReFreshCacheAll 会让 worker 访问违例退出（实测 exitcode=3221225477）"
-             "或把调用挂死到超时；实调会破坏 worker，不能作为常规用例",
+        "refresh_cache", "refresh_cache", {"market": "AG", "force": False}, "top",
+        ["ErrorId", "Error", "run_id"],
+        skip="TQ DLL 的 ReFreshCacheAll 会让调用进程访问违例退出（exitcode=3221225477）；"
+             "已隔离到一次性子进程执行（见 test_refresh_cache_isolated）",
     ),
     "refresh_kline": _s(
         "refresh_kline", "refresh_kline", {"stockList": ["688318.SH"], "period": "1d"}, "top",
         ["ErrorId", "Error", "run_id"],
-        known_missing=["Error"], known_extra=["Msg"],
     ),
 }
 

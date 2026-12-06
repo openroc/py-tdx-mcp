@@ -271,6 +271,50 @@ def test_all_tools_covered(tools):
     assert not (set(tools) - covered), f"这些工具没有测试用例: {sorted(set(tools) - covered)}"
 
 
+def test_trading_dates_count(client):
+    """文档：count>0 时返回从结束日期往前最近的 count 个交易日。"""
+    args = {"market": "SH", "startTime": "20251201", "endTime": "20251231"}
+    all_days = call_tool(client, "get_trading_dates", args)["Data"]
+    limited = call_tool(client, "get_trading_dates", {**args, "count": 10})["Data"]
+    assert len(all_days) > 10, f"区间内的交易日太少，无法验证 count: {all_days}"
+    assert limited == all_days[-10:], f"count=10 应返回最后 10 个交易日: {limited}"
+    RESULTS["get_trading_dates·count"] = ("一致", "count 语义与文档一致（返回最近的 count 个）")
+
+
+def test_more_info_field_list(client):
+    """文档：field_list 字段筛选，传空返回全部。"""
+    resp = call_tool(client, "get_more_info",
+                     {"stockCode": "688318.SH", "fieldList": ["MainBusiness", "SafeValue"]})
+    value = resp.get("Value") or {}
+    assert set(value) == {"MainBusiness", "SafeValue"}, f"fieldList 筛选没生效: {list(value)}"
+    full = call_tool(client, "get_more_info", {"stockCode": "688318.SH"})
+    assert len(full.get("Value") or {}) > len(value), "不传 fieldList 时应返回全部字段"
+    RESULTS["get_more_info·fieldList"] = ("一致", "fieldList 筛选生效")
+
+
+def test_refresh_cache_isolated(client):
+    """refresh_cache：TQ DLL 的 ReFreshCacheAll 会弄崩调用进程。
+
+    隔离到一次性子进程后，调用方拿到文档形状的信封，且 worker 不会被打死。
+    """
+    before = client.get(BASE_URL + "/health", timeout=10).json()
+    resp = call_tool(client, "refresh_cache", {"market": "AG", "force": False})
+    after = client.get(BASE_URL + "/health", timeout=10).json()
+
+    assert "ErrorId" in resp and "Error" in resp, f"不是文档形状的信封: {resp}"
+    assert "run_id" in resp, f"缺少文档声明的 run_id: {resp}"
+    assert "Msg" not in resp, f"DLL 原始的 Msg 字段没有改名成 Error: {resp}"
+    assert after["alive_workers"] == before["alive_workers"], (
+        f"worker 被打死了：{before} → {after}"
+    )
+    assert after["status"] == "ok", f"服务状态异常: {after}"
+    # 服务还能继续干活
+    assert call_tool(client, "get_stock_info", {"stockCode": "688318.SH"}).get("ErrorId") == "0"
+    RESULTS["refresh_cache·隔离"] = (
+        "一致" if resp.get("ErrorId") == "0" else "偏差",
+        f"worker 存活，信封形状符合文档（ErrorId={resp.get('ErrorId')}）")
+
+
 @pytest.mark.parametrize("tool", sorted(LOCAL_ONLY_TOOLS))
 def test_local_only_tools(tool, client, tools):
     """本地独有工具（文档里没有）也要能正常调用。"""
@@ -304,9 +348,8 @@ def test_sector_lifecycle(client):
         resp = call_tool(client, "create_sector",
                          {"blockCode": code, "blockName": "ZZ接口自检"})
         assert resp.get("ErrorId") == "0", resp
-        assert "Error" in SPECS["create_sector"].fields
-        assert "Error" not in resp, f"文档声明的 Error 字段缺失: {resp}"
-        assert "Msg" in resp, f"实际返回的是 Msg: {resp}"
+        assert "Error" in resp, f"文档声明的 Error 字段缺失: {resp}"
+        assert "Msg" not in resp, f"DLL 原始的 Msg 字段没有改名成 Error: {resp}"
 
         resp = call_tool(client, "send_user_block",
                          {"stocks": ["600519.SH"], "blockCode": code, "show": False})
@@ -332,4 +375,4 @@ def test_sector_lifecycle(client):
         call_tool(client, "delete_sector", {"blockCode": code})
 
     RESULTS["板块生命周期(create/send_user_block/list/rename/clear/delete)·出参"] = (
-        "偏差", "文档的 Error 字段实际是 Msg")
+        "一致", "返回值表 {ErrorId, Error, run_id} 与文档一致")
