@@ -4,7 +4,7 @@
 > 运行：`python -m pytest tests/test_mcp_api_docs.py -v -s`
 > 服务地址：环境变量 `TDX_MCP_URL`（默认 `http://localhost:3100`），服务不可达时整组跳过。
 >
-> 本轮实测环境：Python 3.11 / py-tdx-mcp（生产实例 pid 4204，端口 3100）/ TdxW 客户端未重启。
+> 本轮实测环境：Python 3.11 / py-tdx-mcp（生产实例 pid 11544，端口 3100）/ TdxW 客户端未重启。
 
 ## 核对什么
 
@@ -23,16 +23,18 @@
 ## 总览
 
 ```
-106 passed, 6 skipped
+114 passed, 6 skipped
 ```
 
 | 分类 | 数量 | 说明 |
 |------|------|------|
-| ✅ 入参出参都与文档一致 | 19 | 见下表 |
-| ⚠️ 入参有已知偏差 | 8 | 全部记录在 `known_absent_params` / `known_required_diff` |
-| ⚠️ 出参有已知偏差 | 5 类 | 见「偏差清单」 |
+| ✅ 入参出参都与文档一致 | 26 | 见下表 |
+| ✅ 上一轮的入参偏差 | 8 | **已消除**（见「已消除的偏差」） |
+| ✅ 上一轮的出参偏差 | 5 类 | **已消除**（见「已消除的偏差」） |
 | ❌ 文档标注未实现 | 18 | 未暴露成 MCP 工具（符合预期） |
-| ⏭️ 跳过实调 | 6 | `refresh_cache`（会让 worker 崩）+ 5 个有副作用的板块接口 |
+| ⏭️ 跳过实调 | 6 | `refresh_cache`（DLL 会崩调用进程，已隔离）+ 5 个有副作用的板块接口 |
+
+> 上一轮（`9e86f19`）的结果是 19 一致 / 8 入参偏差 / 5 类出参偏差；本轮把这些偏差全部改到与文档一致。
 
 ## 一致（入参出参全部命中）
 
@@ -57,22 +59,38 @@
 | `get_gb_info` | 3 | 全部命中 |
 | `send_message` | 文档无返回值表 | 返回标准信封 |
 
+### 本轮由「偏差」转为「一致」
+
+| 接口 | 文档字段/参数 | 实测 |
+|------|---------------|------|
+| `get_trading_dates` | `count`（返回最近的 count 个交易日） | 传 `count=10` 返回区间最后 10 个交易日 |
+| `get_more_info` | `field_list` | 传 `fieldList` 只返回指定字段，不传返回全部 |
+| `get_financial_data` | `start_time` 必填 | schema 已标必填 |
+| `get_gpjy_value` / `get_bkjy_value` | `field_list` 必填 | schema 已标必填 |
+| `get_stock_list_in_sector` | `list_type` 必填 | schema 已标必填 |
+| `send_user_block` | `block_code` 必填 | schema 已标必填 |
+| `refresh_cache` | `market`/`force` 必填 | schema 已标必填 |
+| `get_divid_factors` | `Type`/`Bonus`/`AllotPrice`/`ShareBonus`/`Allotment` | 5 列全部命中（`Date` 作索引） |
+| `get_ipo_info` | `code`/`name`/`setcode`（小写） | 小写字段命中 |
+| `get_sector_list` | 等价 `get_stock_list('10')` | 587 个板块（`Code`/`Name`），非空 |
+| 板块族 / `send_user_block` / `send_message` / `refresh_cache` / `refresh_kline` | `ErrorId`/`Error`/`run_id` | `Error` 命中，`Msg` 不再出现 |
+
 本地独有工具（上游无文档）同样可用：`get_market_updown_count`、`price_df`、
 `get_trading_calendar`、`get_cb_info`。
 
-## 偏差清单
+## 已消除的偏差（上一轮 → 本轮）
 
 ### 入参（8 个接口）
 
-| 接口 | 偏差 |
-|------|------|
-| `get_trading_dates` | 文档有 `count`，schema 没有；`start_time`/`end_time` 文档可选、MCP 标为必填 |
-| `get_more_info` | 文档有 `field_list`，schema 没有（COMPARISON §3.4） |
-| `get_financial_data` | `start_time` 文档必填、MCP 标为可选 |
-| `get_gpjy_value` / `get_bkjy_value` | `field_list` 文档必填、MCP 标为可选 |
-| `get_stock_list_in_sector` | `list_type` 文档必填、MCP 标为可选 |
-| `send_user_block` | `block_code` 文档必填、MCP 只把 `stocks` 标为必填 |
-| `refresh_cache` | `market`/`force` 文档标必填、MCP 标为可选 |
+| 接口 | 上一轮偏差 | 本轮处理 |
+|------|-----------|---------|
+| `get_trading_dates` | 文档有 `count`，schema 没有；`start_time`/`end_time` 文档可选、MCP 标为必填 | 补 `count`（透传 DLL），`startTime`/`endTime` 改可选 |
+| `get_more_info` | 文档有 `field_list`，schema 没有（COMPARISON §3.4） | 补 `fieldList`，MCP 层按字段名过滤 `Value` |
+| `get_financial_data` | `start_time` 文档必填、MCP 标为可选 | schema 改必填 |
+| `get_gpjy_value` / `get_bkjy_value` | `field_list` 文档必填、MCP 标为可选 | schema 改必填 |
+| `get_stock_list_in_sector` | `list_type` 文档必填、MCP 标为可选 | schema 改必填 |
+| `send_user_block` | `block_code` 文档必填、MCP 只把 `stocks` 标为必填 | schema 补 `blockCode` 必填 |
+| `refresh_cache` | `market`/`force` 文档标必填、MCP 标为可选 | schema 改必填 |
 
 > 除 `get_stock_list` 的 `list_type`（保持蛇形）、`send_message` 的 `msg_str → message`，
 > 以及 `get_sector_list`/`get_stock_list_in_sector` 的 `list_type → listType` 这几个
@@ -80,17 +98,21 @@
 
 ### 出参（5 类）
 
-| 接口 | 文档声明 | 实测 |
-|------|----------|------|
-| `get_divid_factors` | `Type`/`Bonus`/`AllotPrice`/`ShareBonus`/`Allotment` | 只有 `Type`；实际是扁平 dict（`Date`/`Type`/`Value` 三个数组），**4 个字段不存在** |
-| `get_ipo_info` | `SGCode`/`SGDate`/`SGPrice`/`MaxSG`/`PE_Issue`/`code`/`name`/`setcode` | 大写字段都在，但 `code`/`name`/`setcode` 实际是 `Code`/`Name`/`SetCode`（**大小写不符**） |
-| `create_sector`/`rename_sector`/`clear_sector`/`delete_sector`/`send_user_block`/`refresh_cache`/`refresh_kline` | `ErrorId`/`Error`/`run_id` | `Error` 字段不存在，实际是 `Msg` |
-| `get_sector_list` | 等价 `get_stock_list('10')`（全部板块代码） | 调的是 `GetBlockListInStr`（客户端**自建板块**列表），当前客户端该列表为空 → 返回 `[]`（与 Node 实现一致，非本地 bug） |
+| 接口 | 上一轮实测 | 本轮处理 |
+|------|-----------|---------|
+| `get_divid_factors` | 扁平 dict（`Date`/`Type`/`Value`），4 个字段不存在 | 把 `Value` 拆成 `Bonus`/`AllotPrice`/`ShareBonus`/`Allotment` 四列 |
+| `get_ipo_info` | 字段是大写 `Code`/`Name`/`SetCode` | 改名成文档的小写 `code`/`name`/`setcode` |
+| `create_sector`/`rename_sector`/`clear_sector`/`delete_sector`/`send_user_block`/`refresh_cache`/`refresh_kline` | `Error` 不存在，实际是 `Msg` | MCP 层把 `Msg` 改名为 `Error`（值不变） |
+| `get_sector_list` | 调 `GetBlockListInStr`（自建板块），返回 `[]` | 按文档语义改调 `GetStockListInStr('10')`，返回 587 个板块 |
+| `refresh_cache`（稳定性） | `ReFreshCacheAll` 弄崩调用进程（exitcode=3221225477） | 隔离到一次性子进程执行，worker 不再被打死 |
+
+> 与 Node 实现的分歧（Node 仍返回旧的 `Msg`/`Code` 等形状、仍直连会崩的 DLL）：
+> 见 `COMPARISON.md` §7。本地以 `docs/mcp-api/` 文档为基准。
 
 ### 结构性差异（不算失败，但调用方要知道）
 
 - `get_market_data` 方向与文档相反：文档 `{字段: {代码: [值]}}`，本地 `{代码: {字段: [值]}}`（COMPARISON §3.6）。
-- `get_more_info`、`get_scjy_value(_by_date)` 比文档多一层 `Value`（与 Node 一致）。
+- `get_more_info`、`get_relation`、`get_scjy_value(_by_date)` 比文档多一层 `Value`（与 Node 一致）。
 - 多个接口的 DLL 返回字段比文档多（`get_stock_info` 多 52 个、`get_more_info` 多 6 个），文档只列了主要字段。
 
 ## 未实现（18 个，README 标 ❌）
@@ -106,7 +128,7 @@
 
 | 接口 | 原因 |
 |------|------|
-| `refresh_cache` | **TQ DLL 的 `ReFreshCacheAll` 会让 worker 进程访问违例退出**（实测 `exitcode=3221225477`），或把调用挂死到 30s 超时（`Task refresh_cache timeout`）。池能自愈（补 worker、在途请求返回"已退出，任务中断"），但不能作为常规用例 |
+| `refresh_cache` | **TQ DLL 的 `ReFreshCacheAll` 会让调用进程访问违例退出**（实测 `exitcode=3221225477`，独立进程复现），或把调用挂死。本轮已把它隔离到一次性子进程执行（`py_tdx_mcp/refresh.py`）：DLL 崩了只崩子进程，worker 存活，调用方拿到文档形状的 `{ErrorId, Error, run_id}`。但刷新动作本身仍无法成功，因此"出参字段"检查仍跳过，改由 `test_refresh_cache_isolated` 专门验证隔离效果与信封形状 |
 | `create_sector`/`rename_sector`/`clear_sector`/`delete_sector`/`send_user_block` | 有副作用（改客户端自建板块），由 `test_sector_lifecycle` 统一覆盖：建板块 → 写入 → 查成份股 → 改名 → 清空 → 删除，结束删除自建板块不留残留 |
 
 ## 复现

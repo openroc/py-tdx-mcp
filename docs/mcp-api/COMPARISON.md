@@ -279,9 +279,7 @@ C 的 `main.py` 里只有 4 个工具走了 `_normalize_response`（`get_stock_l
 - **`send_user_block` 参数顺序**与文档相反（`stocks` 在前，与 B 一致）。
 - **缺少入参校验**：`get_gb_info`（`count>=1`、`len(dateList)>=count`）、`get_stock_list`（market 白名单）、
   `get_market_data`（股票代码格式）、`dividendType` 非法值回落 `0`。
-- **`get_trading_dates` 缺 `count`**（文档有该参数），无法限制最近 N 个交易日。
-- **`get_more_info` / `get_stock_info` 的 `fieldList`**：`get_stock_info` 的 `fieldList` 仍未透传给 DLL
-  （B 同样未实现）；`get_more_info` 的 schema 中也没有该参数。
+- **`get_stock_info` 的 `fieldList`**：仍未透传给 DLL（B 同样未实现）。
 - **上游 18 个交易/委托类接口**未实现（本项目定位为只读行情服务）。
 - **`download_financial_data`**（B 有）未实现 → 财务/经营数据包无法由 MCP 侧触发下载。
 - **`get_gpjy_value_by_date` / `get_bkjy_value_by_date` 的按期筛选在底层无效**：实测该 DLL 的
@@ -297,16 +295,32 @@ C 的 `main.py` 里只有 4 个工具走了 `_normalize_response`（`get_stock_l
 逐个接口核对 **入参**（参数名 + 必填性）与 **出参**（返回值字段），并断言"实际偏差 == 已知偏差"
 （防止实现或文档漂移）。完整结果见 [`API_TEST_REPORT.md`](./API_TEST_REPORT.md)。
 
-本轮核对**新发现**（此前未记录）：
+核对**新发现**（此前未记录）及本轮处理：
 
-| # | 问题 | 说明 |
-|---|------|------|
-| 1 | **`refresh_cache` 会让 worker 进程崩溃** | TQ DLL 的 `ReFreshCacheAll` 实测 `exitcode=3221225477`（访问违例）或把调用挂死到 30s 超时；池可自愈（补 worker、在途请求返回"已退出，任务中断"），但该接口不能常规调用 |
-| 2 | **`get_sector_list` 语义与文档不符** | 文档写"等价 `get_stock_list('10')`（全部板块代码）"，实现调的是 `GetBlockListInStr`（客户端自建板块列表），当前客户端该列表为空 → 返回 `[]`；**与 B 一致**，非本地 bug |
-| 3 | **板块/刷新类接口的返回字段是 `Msg` 而不是 `Error`** | 文档的 `## 返回值` 表声明 `ErrorId`/`Error`/`run_id`，实测为 `ErrorId`/`Msg`/`run_id` |
-| 4 | **`get_ipo_info` 字段大小写不符** | 文档写小写 `code`/`name`/`setcode`，实测为大写 `Code`/`Name`/`SetCode` |
-| 5 | **`get_divid_factors` 缺 4 个文档字段** | 文档声明 `Bonus`/`AllotPrice`/`ShareBonus`/`Allotment`，实测扁平 dict 只有 `Date`/`Type`/`Value` 三个数组 |
+| # | 问题 | 说明 | 本轮处理 |
+|---|------|------|---------|
+| 1 | **`refresh_cache` 会让 worker 进程崩溃** | TQ DLL 的 `ReFreshCacheAll` 实测 `exitcode=3221225477`（访问违例）或把调用挂死到 30s 超时；池可自愈（补 worker、在途请求返回"已退出，任务中断"），但该接口不能常规调用 | **已隔离**：改到一次性子进程里执行（`py_tdx_mcp/refresh.py`），DLL 崩了只崩子进程，worker 存活，调用方拿到文档形状的 `{ErrorId, Error, run_id}`。刷新动作本身仍失败（DLL 缺陷，需上游修复） |
+| 2 | **`get_sector_list` 语义与文档不符** | 文档写"等价 `get_stock_list('10')`（全部板块代码）"，实现调的是 `GetBlockListInStr`（客户端自建板块列表），当前客户端该列表为空 → 返回 `[]`；**与 B 一致**，非本地 bug | **已按文档改**：改调 `GetStockListInStr('10')`，实测返回 587 个板块 |
+| 3 | **板块/刷新类接口的返回字段是 `Msg` 而不是 `Error`** | 文档的 `## 返回值` 表声明 `ErrorId`/`Error`/`run_id`，实测为 `ErrorId`/`Msg`/`run_id` | **已改**：MCP 层把 `Msg` 改名为 `Error`（值不变） |
+| 4 | **`get_ipo_info` 字段大小写不符** | 文档写小写 `code`/`name`/`setcode`，实测为大写 `Code`/`Name`/`SetCode` | **已改**：MCP 层改名为小写 |
+| 5 | **`get_divid_factors` 缺 4 个文档字段** | 文档声明 `Bonus`/`AllotPrice`/`ShareBonus`/`Allotment`，实测扁平 dict 只有 `Date`/`Type`/`Value` 三个数组 | **已改**：把 `Value` 数组拆成四个具名列 |
 
-> 上表第 3–5 项属**文档与实现**的差异（实现与 B 对齐），不打算改实现；
-> 第 1 项属 **DLL 缺陷**，需要上游修复。
+另有 8 项**入参**偏差（`count`/`field_list` 缺失、必填性不一致等）一并消除，详见
+[`API_TEST_REPORT.md`](./API_TEST_REPORT.md) 的「已消除的偏差」。
+
+## 7. 与 B（node-tdx-mcp）的返回值分歧（2026-12-06）
+
+第 2–5 项的改动使本地的返回形状**与 B 不再一致**。取舍：以本目录 `docs/mcp-api/*.md`
+（上游 tqcenter 文档）为事实基准，本地跟文档走；B 跟实现走。
+
+| 接口 | 本地（跟文档） | B（node-tdx-mcp） |
+|------|---------------|-------------------|
+| `get_divid_factors` | `{Date, Type, Bonus, AllotPrice, ShareBonus, Allotment}` | `{Date, Type, Value}`（`Value` 为二维数组） |
+| `get_ipo_info` | `code` / `name` / `setcode`（小写） | `Code` / `Name` / `SetCode`（大写） |
+| 板块族 / `send_user_block` / `send_message` / `refresh_cache` / `refresh_kline` | `Error` | `Msg` |
+| `get_sector_list` | `GetStockListInStr('10')` → 587 个板块 | `GetBlockListInStr` → 客户端自建板块（当前为空） |
+| `refresh_cache` | 一次性子进程隔离，worker 不被打死 | 直连 DLL，调用进程会崩 |
+
+B 的验收套件（`src/bin/mcp-test-all.py`）在本轮改动后仍 **32/32 PASS**（断言较宽松，
+只检查关键字段存在），因此两边的行为差异不会破坏既有调用方。
 
