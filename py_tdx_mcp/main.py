@@ -85,8 +85,29 @@ class HealthCheckLoop:
                     continue
 
                 if not self.pool._running:
-                    # 工作池尚未建立（等待客户端就绪），跳过探针
-                    logger.debug("Health check skipped: pool not ready")
+                    # 池停摆：不能直接跳过——否则池一旦不可用，健康检查永远不工作，
+                    # 服务器会"进程活着但服务已死"。
+                    if not self.pool._bootstrap_done:
+                        # 首次建池由启动流程负责，避免并发重建
+                        logger.debug("Health check skipped: pool bootstrap in progress")
+                        continue
+                    if now - self._last_reinit_time < self._reinit_cooldown:
+                        logger.debug(
+                            "Health check skipped: pool not running, reinit cooling down (%.0fs remaining)",
+                            self._reinit_cooldown - (now - self._last_reinit_time),
+                        )
+                        continue
+                    logger.warning("工作池未运行，尝试重建")
+                    self._last_reinit_time = now
+                    if await self.pool.reinitialize():
+                        self._consecutive_failures = 0
+                        self._reinit_cooldown = 60.0
+                    else:
+                        self._reinit_cooldown = min(self._reinit_cooldown * 2, self._max_cooldown)
+                        # 池重建不起来 → 同样是客户端侧故障，升级为重启客户端
+                        await self._escalate_client_restart(
+                            now, "池重建后 TQ 连接仍不可用（工作池未运行）"
+                        )
                     continue
 
                 result = await self.pool.submit("get_trading_calendar", "SH", "", "", 5)
@@ -140,7 +161,9 @@ class HealthCheckLoop:
             except asyncio.CancelledError:
                 return
             except Exception as e:
-                logger.warning("Health check exception: %s", e)
+                # 用 exception 打全栈：此前只打 str(e)，KeyError(' $_') 这类信息
+                # 完全看不出是哪一步炸的，直接掩盖了故障。
+                logger.exception("Health check exception: %s", e)
 
     def _client_restart_allowed(self, now: float) -> bool:
         """客户端重启节流判断"""
@@ -165,10 +188,14 @@ class HealthCheckLoop:
             )
             return False
         logger.error("TQ 连接不可用且池重建无效，重启 TdxW.exe 客户端: %s", reason)
-        ok = await self.monitor.request_restart(reason)
-        # 无论是否成功结束进程都计入节流，避免反复重启
-        self._client_restarts.append(now)
-        self._reinit_cooldown = 60.0
+        try:
+            ok = await self.monitor.request_restart(reason)
+        finally:
+            # 无论是否成功结束进程都计入节流，避免反复重启。
+            # 必须放在 finally：request_restart 抛异常时若跳过这里，
+            # "≥10 分钟/≤3 次每小时"的节流会被完全绕过（重启风暴）。
+            self._client_restarts.append(now)
+            self._reinit_cooldown = 60.0
         return ok
 
 

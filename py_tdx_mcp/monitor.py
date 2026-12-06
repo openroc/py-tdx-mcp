@@ -124,14 +124,18 @@ class TdxMonitor:
         注意：内部是同步的 PowerShell 调用（最长 20s），调用方在事件循环里
         必须走 kill_tdxw_async()，否则会卡住整个服务器。
         """
+        # 注意：这里必须用字符串拼接而不是 .format()/f-string。
+        # PowerShell 脚本里有大量 { }（Where-Object { ... }、ForEach-Object { ... }），
+        # 用 .format() 时必须写成 {{ }}，漏一处就会把 "{ $_.Path ... }" 当成字段名，
+        # 抛 KeyError(' $_')，导致"重启客户端"永远不生效。
         script = (
-            "$target = '{target}'\n"
+            "$target = '" + _ps_escape(self.tdxw_path) + "'\n"
             "$killed = 0\n"
             "Get-Process -Name TdxW -ErrorAction SilentlyContinue | "
             "Where-Object { $_.Path -eq $target } | "
-            "ForEach-Object {{ Stop-Process -Id $_.Id -Force -ErrorAction SilentlyContinue; $killed++ }}\n"
+            "ForEach-Object { Stop-Process -Id $_.Id -Force -ErrorAction SilentlyContinue; $killed++ }\n"
             "Write-Output $killed\n"
-        ).format(target=_ps_escape(self.tdxw_path))
+        )
         try:
             r = subprocess.run(
                 ["powershell", "-ExecutionPolicy", "Bypass", "-NoProfile", "-Command", "-"],
