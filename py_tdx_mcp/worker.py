@@ -170,5 +170,10 @@ class TqWorker(mp.Process):
             return {"ErrorId": "-1", "Error": "TQ not initialized"}
         if not hasattr(self.tq, method):
             return {"ErrorId": "-1", "Error": f"Unknown method: {method}"}
+        if method == "refresh_cache":
+            # ReFreshCacheAll 会让调用进程访问违例退出，放到一次性子进程里跑，
+            # 崩了只崩子进程，worker 不会被打死（见 refresh.py）
+            from .refresh import refresh_cache_isolated
+            return refresh_cache_isolated(self.dll_path, self.tq.connection_dir)
         func = getattr(self.tq, method)
         return func(*args, **kwargs)

@@ -311,6 +311,72 @@ def _strip_run_id(result):
     return result
 
 
+def _msg_to_error(result):
+    """把客户端交互类接口的 Msg 字段改名为 Error。
+
+    TQ DLL 的客户端交互接口（UserBlockControl / SetResToMain / ReFreshCache*）
+    用 `Msg` 回消息，而上游文档（docs/mcp-api/create_sector.md 等）的返回值表
+    统一是 `{ErrorId, Error, run_id}`，这里只改字段名，值不变。
+    """
+    if not isinstance(result, dict) or "Msg" not in result:
+        return result
+    out = dict(result)
+    out["Error"] = out.pop("Msg")
+    return out
+
+
+def _shape_divid_factors(result):
+    """把分红配送的返回整形成文档里的列结构。
+
+    DLL 返回：`{"Date": [...], "Type": [...], "Value": [[Bonus, AllotPrice, ShareBonus, Allotment], ...]}`
+    文档（get_divid_factors.md）的返回是一张表：Date 索引 + Type/Bonus/AllotPrice/
+    ShareBonus/Allotment 五列，这里把 Value 拆成四个具名列。
+    """
+    if not isinstance(result, dict):
+        return result
+    value = result.get("Value")
+    if not isinstance(value, list) or not value:
+        return result
+    columns = ("Bonus", "AllotPrice", "ShareBonus", "Allotment")
+    out = {k: v for k, v in result.items() if k != "Value"}
+    for i, name in enumerate(columns):
+        out[name] = [row[i] if isinstance(row, list) and len(row) > i else ""
+                     for row in value]
+    return out
+
+
+def _shape_ipo_info(result):
+    """新股申购：文档里的字段名是小写的 code/name/setcode。"""
+    if not isinstance(result, dict):
+        return result
+    value = result.get("Value")
+    if not isinstance(value, list):
+        return result
+    rename = {"Code": "code", "Name": "name", "SetCode": "setcode"}
+    out = dict(result)
+    out["Value"] = [
+        {rename.get(k, k): v for k, v in item.items()} if isinstance(item, dict) else item
+        for item in value
+    ]
+    return out
+
+
+def _filter_value_fields(raw: dict, field_list: list) -> dict:
+    """按字段名过滤 Value 字典（大小写不敏感），用于 get_more_info 的 field_list。"""
+    if not isinstance(raw, dict) or not field_list:
+        return raw
+    value = raw.get("Value")
+    if not isinstance(value, dict):
+        return raw
+    wanted = {str(f).lower() for f in field_list}
+    matched = [k for k in value if k.lower() in wanted]
+    if not matched:
+        return raw
+    out = dict(raw)
+    out["Value"] = {k: value[k] for k in matched}
+    return out
+
+
 def _extract_dates(results: dict) -> list:
     """从各股票的原始 K 线结果中提取日期列表。
 
@@ -494,18 +560,25 @@ async def route_tool_call(pool: PoolManager, name: str, args: dict) -> dict:
                                   args.get("endTime", "")))
 
     # get_trading_dates
+    # 文档：count>0 时返回从结束日期往前最近的 count 个交易日（DLL 原生支持）
     if name == "get_trading_dates":
+        count = args.get("count", -1)
+        try:
+            count = int(count)
+        except (TypeError, ValueError):
+            count = -1
         return _normalize_response(name, await pool.submit("get_trading_calendar",
                                   args.get("market", ""),
                                   args.get("startTime", ""),
-                                  args.get("endTime", "")))
+                                  args.get("endTime", ""),
+                                  count))
 
     # get_divid_factors
     if name == "get_divid_factors":
-        return await pool.submit("get_divid_factors",
+        return _shape_divid_factors(await pool.submit("get_divid_factors",
                                   args.get("stockCode", ""),
                                   args.get("startTime", ""),
-                                  args.get("endTime", ""))
+                                  args.get("endTime", "")))
 
     # price_df
     if name == "price_df":
@@ -611,13 +684,14 @@ async def route_tool_call(pool: PoolManager, name: str, args: dict) -> dict:
 
     # get_ipo_info
     if name == "get_ipo_info":
-        return await pool.submit("get_ipo_info",
+        return _shape_ipo_info(await pool.submit("get_ipo_info",
                                   args.get("ipoType", 0),
-                                  args.get("ipoDate", 0))
+                                  args.get("ipoDate", 0)))
 
     # get_more_info
     if name == "get_more_info":
-        return await pool.submit("get_more_info", args.get("stockCode", ""))
+        result = await pool.submit("get_more_info", args.get("stockCode", ""))
+        return _filter_value_fields(result, args.get("fieldList", []))
 
     # send_user_block - uses SetResToMain with format: XG,block_code||stocks_str||show
     if name == "send_user_block":
@@ -627,33 +701,33 @@ async def route_tool_call(pool: PoolManager, name: str, args: dict) -> dict:
         # Convert stocks to market#code format
         stocks_str = _convert_stocks_to_str(stocks)
         data = f"XG,{block_code}||{stocks_str}||{'1' if show else '0'}"
-        return await pool.submit("set_res_to_main", data)
+        return _msg_to_error(await pool.submit("set_res_to_main", data))
 
     # send_message
     if name == "send_message":
-        return await pool.submit("send_message", args.get("message", ""))
+        return _msg_to_error(await pool.submit("send_message", args.get("message", "")))
 
     # create_sector - UserBlockControl op_type=1
     if name == "create_sector":
-        return await pool.submit("user_block_control",
+        return _msg_to_error(await pool.submit("user_block_control",
                                   1,  # op_type
                                   args.get("blockCode", ""),
-                                  args.get("blockName", ""))
+                                  args.get("blockName", "")))
 
     # delete_sector - UserBlockControl op_type=2
     if name == "delete_sector":
-        return await pool.submit("user_block_control", 2, args.get("blockCode", ""), "none")
+        return _msg_to_error(await pool.submit("user_block_control", 2, args.get("blockCode", ""), "none"))
 
     # rename_sector - UserBlockControl op_type=3
     if name == "rename_sector":
-        return await pool.submit("user_block_control",
+        return _msg_to_error(await pool.submit("user_block_control",
                                   3,
                                   args.get("blockCode", ""),
-                                  args.get("blockName", ""))
+                                  args.get("blockName", "")))
 
     # clear_sector - UserBlockControl op_type=4
     if name == "clear_sector":
-        return await pool.submit("user_block_control", 4, args.get("blockCode", ""), "CLEAR")
+        return _msg_to_error(await pool.submit("user_block_control", 4, args.get("blockCode", ""), "CLEAR"))
 
     # get_relation
     if name == "get_relation":
@@ -667,9 +741,10 @@ async def route_tool_call(pool: PoolManager, name: str, args: dict) -> dict:
                                   args.get("count", 1))
 
     # refresh_cache
-    # TQ DLL 只提供 ReFreshCacheAll（全量刷新），market / force 无对应底层能力，接收但忽略
+    # TQ DLL 只提供 ReFreshCacheAll（全量刷新），market / force 无对应底层能力，接收但忽略；
+    # 该 DLL 调用会弄崩进程，已隔离到一次性子进程里执行（见 refresh.py）
     if name == "refresh_cache":
-        return await pool.submit("refresh_cache")
+        return _msg_to_error(await pool.submit("refresh_cache"))
 
     # refresh_kline
     if name == "refresh_kline":
@@ -679,9 +754,9 @@ async def route_tool_call(pool: PoolManager, name: str, args: dict) -> dict:
                 "ErrorId": "-5",
                 "Error": f"周期格式错误：{period}（刷新K线仅支持 {', '.join(sorted(VALID_KLINE_PERIODS))}）",
             }
-        return await pool.submit("refresh_kline",
+        return _msg_to_error(await pool.submit("refresh_kline",
                                   args.get("stockList", []),
-                                  period)
+                                  period))
 
     return {"ErrorId": "-1", "Error": f"Unknown tool: {name}"}
 

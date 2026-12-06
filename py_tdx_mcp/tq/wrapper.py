@@ -97,10 +97,11 @@ def _quarter_date(year: int, mmdd: int) -> str:
 
 
 class TqWrapper:
-    def __init__(self, dll_path: str, connection_path: str = ""):
+    def __init__(self, dll_path: str, connection_path: str = "", conn_filename: str = ""):
         self.dll_path = dll_path
         # connection_path is the TdxW directory where connection files are created
         self.connection_dir = connection_path or str(Path(dll_path).parent.parent)
+        self.conn_filename = conn_filename
         self._conn_file = None
         self._lib = None
         self._run_id = None
@@ -108,10 +109,13 @@ class TqWrapper:
 
     def _create_conn_file(self) -> str:
         """创建连接文件"""
-        ts = int(time.time() * 1000)
-        rand = random.randint(100000, 999999)
-        pid = os.getpid()
-        filename = f"tms_remote_{ts}_{pid}_{rand}.py"
+        if self.conn_filename:
+            filename = self.conn_filename
+        else:
+            ts = int(time.time() * 1000)
+            rand = random.randint(100000, 999999)
+            pid = os.getpid()
+            filename = f"tms_remote_{ts}_{pid}_{rand}.py"
         path = os.path.join(self.connection_dir, filename)
         with open(path, 'w') as f:
             f.write('')
@@ -210,12 +214,14 @@ class TqWrapper:
             self._run_id, _b(market), _b(start_str), _b(end_str), count, timeout))
 
     def get_sector_list(self, list_type: int = 0) -> dict:
-        r = self._call_no_retry(lambda: self._lib.GetBlockListInStr(self._run_id, list_type))
+        # 文档（get_sector_list.md）：本接口相当于 get_stock_list('10')，
+        # 即"A股全部板块代码列表"，而不是客户端的自建板块列表。
+        r = self._call_no_retry(lambda: self._lib.GetStockListInStr(self._run_id, _b("10"), list_type))
         sectors = r.get("Value", r.get("Data", []))
         if not isinstance(sectors, list):
             return {"ErrorId": "0", "Data": []}
         if list_type == 0:
-            sectors = [s.replace('.1', '.SH').replace('.0', '.SZ').replace('.2', '.BJ') if isinstance(s, str) else s for s in sectors]
+            sectors = [self._restore_suffix(s) if isinstance(s, str) else s for s in sectors]
         return {"ErrorId": "0", "Data": sectors}
 
     def get_stock_list_in_sector(self, block_code: str, block_type: int = 0, list_type: int = 0) -> dict:
