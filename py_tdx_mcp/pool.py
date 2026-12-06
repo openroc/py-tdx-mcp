@@ -99,6 +99,7 @@ class PoolManager:
         self._consecutive_init_failures = 0
         self._bootstrap_done = False   # 首次建池是否已由启动流程尝试过
         self._last_activity_time = 0.0  # time.time() of last _pending change
+        self._scale_up_streak = 0       # 连续"满负荷"采样次数（扩容需持续压力）
         self._monitor_restart_pending = False
         # P0-1: track which worker is assigned which task so scale_down can skip busy workers
         self._pending_task_workers: dict[int, int] = {}  # task_id -> worker_id
@@ -283,17 +284,19 @@ class PoolManager:
 
         primary_err = result.get("ErrorId")
         try:
+            # fallback 用轻量的单股查询（get_market_data 要拉 K 线，明显更重），
+            # 同样带 DLL 层短超时
             fallback = await self.submit(
-                "get_market_data", "000001.SH", "", "", "1d", 0, 1, 5000,
+                "get_stock_info", "000001.SZ", 5000,
                 _timeout=self._probe_timeout, _internal=True,
             )
         except Exception as e:
             return False, f"探针异常: {e}"
         if fallback.get("ErrorId") == "0":
-            return True, "get_market_data OK"
+            return True, "get_stock_info OK"
         return False, (
             f"get_trading_calendar ErrorId={primary_err}, "
-            f"get_market_data ErrorId={fallback.get('ErrorId')}"
+            f"get_stock_info ErrorId={fallback.get('ErrorId')}"
         )
 
     def _prune_dead_workers(self) -> list[int]:
@@ -627,9 +630,19 @@ class PoolManager:
             self._write_worker_log(item)
 
     async def _scaling_loop(self):
-        """后台自动伸缩：积压tasks扩容、空闲缩容"""
+        """后台自动伸缩：按**持续积压**扩容、空闲缩容。
+
+        扩容不能只看 5s 瞬时采样：一次并发突发（恰好 pending == workers）就会
+        白白拉起一个 worker，之后还要等 30s 空闲才缩回去。
+        规则：
+          - pending ≥ workers 且**连续**满足 SCALE_UP_STREAK 次（默认 10s）才扩容；
+          - pending ≥ workers × SCALE_UP_OVERLOAD（明显过载）时立即扩容，按需爬坡；
+          - 空池（workers == 0）不扩容——只会白起注定失败的 worker。
+        """
         SCALE_INTERVAL = 5       # 检查间隔（秒）
         SCALE_DOWN_IDLE = 30     # 空闲多久后缩容（秒）
+        SCALE_UP_STREAK = 2      # 连续满负荷采样几次才扩容（2 × 5s = 10s）
+        SCALE_UP_OVERLOAD = 2    # pending ≥ workers × 2 视为过载，立即扩容
         try:
             while self._running:
                 await asyncio.sleep(SCALE_INTERVAL)
@@ -637,19 +650,26 @@ class PoolManager:
                     continue
                 n_workers = len(self.workers)
                 n_pending = len(self._pending)
+                if n_pending > 0:
+                    self._last_activity_time = time.time()
+
                 if n_workers > 0 and n_pending >= n_workers and n_workers < self.config.max_workers:
-                    # n_workers > 0：空池时扩容只会白起一批注定失败的 worker
-                    added = await self.scale_up()
-                    if added:
-                        self.logger.info("弹性扩容: worker=%d→%d, pending=%d", n_workers, n_workers + 1, n_pending)
-                elif n_pending == 0 and n_workers > self.config.min_workers:
+                    self._scale_up_streak += 1
+                    overloaded = n_pending >= n_workers * SCALE_UP_OVERLOAD
+                    if overloaded or self._scale_up_streak >= SCALE_UP_STREAK:
+                        added = await self.scale_up()
+                        if added:
+                            self.logger.info("弹性扩容: worker=%d→%d, pending=%d", n_workers, n_workers + 1, n_pending)
+                        self._scale_up_streak = 0
+                else:
+                    self._scale_up_streak = 0
+
+                if n_pending == 0 and n_workers > self.config.min_workers:
                     idle_secs = time.time() - self._last_activity_time
                     if idle_secs > SCALE_DOWN_IDLE:
                         removed = await self.scale_down()
                         if removed:
                             self.logger.info("弹性缩容: worker=%d→%d", n_workers, n_workers - 1)
-                elif n_pending > 0:
-                    self._last_activity_time = time.time()
         except asyncio.CancelledError:
             pass
 

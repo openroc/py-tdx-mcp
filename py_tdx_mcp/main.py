@@ -111,7 +111,7 @@ class HealthCheckLoop:
                         )
                     continue
 
-                result = await self.pool.submit("get_trading_calendar", "SH", "", "", 5)
+                result = await self.pool.submit("get_trading_calendar", "SH", "", "", 5, 8000)
                 if result.get("ErrorId") == "0" and result.get("Date"):
                     self._consecutive_failures = 0
                     self._reinit_cooldown = 60.0
@@ -119,7 +119,8 @@ class HealthCheckLoop:
                     continue
 
                 logger.warning("Health check primary probe failed (ErrorId=%s), trying fallback", result.get("ErrorId"))
-                fallback = await self.pool.submit("get_market_data", "000001.SH", "", "", "1d", 0, 1)
+                # fallback 用轻量的单股查询（get_market_data 要拉 K 线，明显更重）
+                fallback = await self.pool.submit("get_stock_info", "000001.SZ", 5000)
                 if fallback.get("ErrorId") == "0":
                     logger.info("Health check fallback OK, skipping reinit")
                     self._consecutive_failures = 0

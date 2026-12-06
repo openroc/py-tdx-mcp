@@ -106,7 +106,9 @@ class TqWorker(mp.Process):
         # 预热 + 重试：与 Node health check 对齐，多次 InitConnect 直到数据可用
         for attempt in range(5):
             try:
-                r = self.tq.get_market_data("000001.SH", "", "", "1d", count=1)
+                # 显式短超时：TQ 挂死时默认 60s 的 DLL 超时会把这个 worker 拖住好几分钟，
+                # 远超池的 init 等待时间（20s），不如快速失败让池重新拉起。
+                r = self.tq.get_market_data("000001.SH", "", "", "1d", count=1, timeout=10000)
                 ok = r.get("ErrorId") == "0"
                 # 额外预热交易日历（Node health check 也调用 getTradingCalendar）
                 if ok:

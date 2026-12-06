@@ -88,7 +88,7 @@ HTTP POST /mcp → handle_mcp() → route_tool_call()
 
 **Self-healing (pool rebuild → client restart):**
 - `PoolManager.reinitialize()` returns **True only when TQ is actually usable** — worker init status reported
-  over `init_queue` + one real probe call (`get_trading_calendar`, fallback `get_market_data`).
+  over `init_queue` + one real probe call (`get_trading_calendar`, fallback `get_stock_info`).
   Process liveness alone is *not* a success criterion (a worker can be alive while its DLL connection is broken).
 - Dead workers are pruned from the pool (`_prune_dead_workers`) so tasks are never assigned to a dead process.
 - Health check escalation: probe fails → pool rebuild → rebuild still unusable → **restart TdxW.exe client**
@@ -118,9 +118,11 @@ HTTP POST /mcp → handle_mcp() → route_tool_call()
   失败后按 5s→20s 的退避重试（独立于"等客户端"的期限），直到探针通过或超过期限。
   建池未完成时（`_bootstrap_done == False`）**外部请求一律等待**（`PoolManager.submit()` 门控），
   半成品池（进程活着但 TQ 没连上）只会被健康检查/监控的内部探针使用。
-- **探针必须给 DLL 层设短超时**（`get_trading_calendar` 8s、`get_market_data` 5s）：TQ 挂死时调用会一直占着
-  worker，默认 60s 超时会让小池被"假死"调用占满。
-- **空池不扩容**：`_scaling_loop()` 的扩容条件带 `n_workers > 0`，否则空池会不停白起注定失败的 worker。
+- **探针必须给 DLL 层设短超时**（`get_trading_calendar` 8s、fallback `get_stock_info` 5s）：TQ 挂死时调用会一直占着
+  worker，默认 60s 超时会让小池被"假死"调用占满。探针 fallback 也要**轻量**（单股查询，不要用要拉 K 线的
+  `get_market_data`）；worker 预热的 `get_market_data` 也要显式 `timeout=10000`。
+- **扩容看持续积压，不看瞬时采样**：`_scaling_loop()` 要求"满负荷"连续 2 次（10s）才扩容；积压达到 worker 数的
+  2 倍视为过载则立即扩容；空池（`n_workers == 0`）不扩容，否则会不停白起注定失败的 worker。
 
 **Blocking calls:**
 - Anything that blocks (PowerShell/subprocess in `monitor.py`, `process.join()` in `pool.py`) must run through
