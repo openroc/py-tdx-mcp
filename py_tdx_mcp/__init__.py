@@ -1,5 +1,26 @@
 """py-tdx-mcp: Python TDX MCP Server"""
+import sys
+
 __version__ = "0.1.0"
+
+
+def _patch_console_encoding() -> None:
+    """让控制台输出在非 UTF-8 代码页下也不崩。
+
+    本服务的日志与 CLI 帮助都是中文。stdout/stderr 一旦被重定向到管道或文件，
+    Python 就不再走 Windows 控制台 API，而是用 ANSI 代码页编码且 ``errors='strict'``，
+    遇到中文直接抛 `UnicodeEncodeError`——CLI 帮助会以退出码 1 结束，日志则刷
+    "--- Logging error ---"（2026-12-06 GitHub Actions 首次运行就是这么失败的：
+    runner 是英文 Windows，代码页 cp437）。
+
+    这里统一改成 UTF-8 + ``errors='replace'``：真实控制台走控制台 API 不受影响，
+    重定向到文件时得到的是 UTF-8（而不是一堆问号或转义序列）。
+    """
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(encoding="utf-8", errors="replace")
+        except Exception:
+            pass
 
 
 def _patch_ssl_default_certs() -> None:
@@ -42,3 +63,4 @@ def _patch_ssl_default_certs() -> None:
 
 
 _patch_ssl_default_certs()
+_patch_console_encoding()
