@@ -16,8 +16,47 @@ from .worker import TqWorker, Task, Result
 
 
 WATCHDOG_INTERVAL = 5          # 存活巡检间隔（秒）
-SPAWN_GRACE = 20               # 新建 worker 的宽限期（秒），期内退出视为初始化失败
+SPAWN_GRACE = 30               # 新建 worker 的宽限期（秒），期内退出视为初始化失败
 MAX_CONSECUTIVE_INIT_FAILURES = 3   # 连续初始化失败达到该次数后停止自动补充
+
+
+def _parse_conn_file_pid(filename: str) -> int | None:
+    """从 tms_remote_<时间戳>_<pid>_<随机数>.py 中解析属主进程 pid。"""
+    parts = filename[:-3].split("_") if filename.endswith(".py") else filename.split("_")
+    if len(parts) < 4:
+        return None
+    try:
+        return int(parts[-2])
+    except ValueError:
+        return None
+
+
+def _pid_alive(pid: int) -> bool:
+    """判断 pid 是否对应一个活着的进程（判断不了时保守认为活着）。"""
+    if pid <= 0:
+        return False
+    if os.name == "nt":
+        try:
+            import ctypes
+            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            handle = kernel32.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+            if handle:
+                kernel32.CloseHandle(handle)
+                return True
+            if ctypes.get_last_error() == 5:  # ERROR_ACCESS_DENIED → 进程存在，只是没权限
+                return True
+            return False
+        except Exception:
+            return True
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return True
 
 
 class WorkerState(Enum):
@@ -32,6 +71,9 @@ class WorkerInfo:
     id: int
     process: TqWorker
     state: WorkerState
+    # 每个 worker 一条独立任务队列：
+    # 共享队列时"任务归属哪个 worker"只是猜测，缩容时的停止哨兵也会被任意 worker 抢走
+    task_queue: "mp.Queue | None" = None
     task_count: int = 0
 
 
@@ -40,7 +82,6 @@ class PoolManager:
         self.config = config
         self.logger = logging.getLogger("tdx")
         self.workers: dict[int, WorkerInfo] = {}
-        self.task_queue: mp.Queue = mp.Queue()
         self.result_queue: mp.Queue = mp.Queue()
         self.init_queue: mp.Queue = mp.Queue()   # worker 初始化状态上报通道
         self.log_queue: mp.Queue = mp.Queue()     # worker 日志上报通道（父进程统一写日志文件）
@@ -93,19 +134,40 @@ class PoolManager:
                 except (asyncio.CancelledError, asyncio.TimeoutError):
                     pass
                 setattr(self, task_name, None)
-        for info in self.workers.values():
+        workers = list(self.workers.values())
+        # 每个 worker 只在自己的队列里收到停止哨兵 → 退出的一定是它自己
+        for info in workers:
             try:
-                self.task_queue.put(None)
-            except:
+                if info.task_queue is not None:
+                    info.task_queue.put(None)
+            except Exception:
                 pass
         loop = asyncio.get_event_loop()
         join_tasks = [
             loop.run_in_executor(None, lambda p=info.process: p.join(timeout=3))
-            for info in self.workers.values()
+            for info in workers
         ]
         if join_tasks:
             await asyncio.gather(*join_tasks, return_exceptions=True)
+        # 超时未退出的 worker 直接终止：否则会留下"活着但不受池管理"的僵尸进程
+        stragglers = [info for info in workers if info.process.is_alive()]
+        for info in stragglers:
+            try:
+                info.process.terminate()
+            except Exception:
+                pass
+        if stragglers:
+            await asyncio.gather(*[
+                loop.run_in_executor(None, lambda p=info.process: p.join(timeout=2))
+                for info in stragglers
+            ], return_exceptions=True)
+            self.logger.warning("强制结束了 %d 个未退出的 worker", len(stragglers))
+        for info in workers:
+            self._close_queue(info.task_queue)
         self.workers.clear()
+        self._spawned_at.clear()
+        self._worker_task_counts.clear()
+        self._pending_task_workers.clear()
         # F: worker 已全部退出，日志通道最后关闭，保证收尾日志也写进主日志文件
         self._log_running = False
         log_task = self._log_loop_task
@@ -122,12 +184,40 @@ class PoolManager:
                 f.set_exception(Exception("Pool stopped"))
         self._pending.clear()
 
+    @staticmethod
+    def _close_queue(q):
+        """关闭并丢弃一个 mp.Queue。
+
+        必须 cancel_join_thread()：否则队列被 GC 时 feeder 线程会阻塞在
+        "把缓冲区写满的管道"上（worker 已死时管道写不进去），把事件循环卡住。
+        """
+        if q is None:
+            return
+        try:
+            q.cancel_join_thread()
+        except Exception:
+            pass
+        try:
+            q.close()
+        except Exception:
+            pass
+
     def _cleanup_stale_conn_files(self):
-        """清理 TdxW 目录中残留的 tms_remote_*.py 连接文件"""
+        """清理 TdxW 目录中残留的 tms_remote_*.py 连接文件。
+
+        只删"属主进程已经不存在"的文件：同一台机器上可能有别的实例
+        （例如用户自己跑的另一个端口）在用这些文件，全删会打断它们的 IPC。
+        """
         try:
             conn_dir = str(Path(self.config.dll_path).parent.parent)
             pattern = os.path.join(conn_dir, "tms_remote_*.py")
-            stale = glob.glob(pattern)
+            stale = []
+            for f in glob.glob(pattern):
+                pid = _parse_conn_file_pid(os.path.basename(f))
+                if pid is None:
+                    continue  # 认不出来的文件名一律保留
+                if not _pid_alive(pid):
+                    stale.append(f)
             if stale:
                 for f in stale:
                     try:
@@ -212,12 +302,13 @@ class PoolManager:
             self._worker_task_counts.pop(wid, None)
             self._spawned_at.pop(wid, None)
             try:
-                info.process.join(timeout=0.1)
+                info.process.join(timeout=0)   # 进程已退出，非阻塞回收
             except Exception:
                 pass
             self.logger.warning(
                 "Worker-%d 已退出（exitcode=%s），从池中移除", wid, info.process.exitcode
             )
+            self._close_queue(info.task_queue)
         return dead
 
     async def _reinitialize_impl(self, max_retries: int = 3, retry_delay: float = 1.0) -> bool:
@@ -234,7 +325,6 @@ class PoolManager:
                 await self.stop()
                 self._cleanup_stale_conn_files()
                 await asyncio.sleep(0.5)
-                self._drain_queue(self.task_queue)
                 self._drain_queue(self.result_queue)
                 self._drain_queue(self.init_queue)
                 await self.start()
@@ -286,16 +376,20 @@ class PoolManager:
         worker_id = self.next_worker_id
         self.next_worker_id += 1
 
+        # 每个 worker 独立的任务队列：任务真正投递给被选中的那个 worker
+        worker_queue: mp.Queue = mp.Queue()
         process = TqWorker(
             worker_id=worker_id,
             dll_path=self.config.dll_path,
-            task_queue=self.task_queue,
+            task_queue=worker_queue,
             result_queue=self.result_queue,
             init_queue=self.init_queue,
             log_queue=self.log_queue,
             log_level=self.config.log_level,
         )
-        info = WorkerInfo(id=worker_id, process=process, state=WorkerState.IDLE)
+        info = WorkerInfo(
+            id=worker_id, process=process, state=WorkerState.IDLE, task_queue=worker_queue
+        )
         self.workers[worker_id] = info
         self._spawned_at[worker_id] = time.time()
         process.start()
@@ -345,7 +439,7 @@ class PoolManager:
             spawned = self._spawned_at.pop(wid, now)
             age = now - spawned
             try:
-                info.process.join(timeout=0.1)
+                info.process.join(timeout=0)   # 进程已退出，非阻塞回收
             except Exception:
                 pass
             code = info.process.exitcode
@@ -360,6 +454,7 @@ class PoolManager:
                     "Worker-%d 异常退出（exitcode=%s，已运行 %.0fs）", wid, code, age
                 )
             self._fail_tasks_of_worker(wid)
+            self._close_queue(info.task_queue)
 
         if self._consecutive_init_failures >= MAX_CONSECUTIVE_INIT_FAILURES:
             if self._consecutive_init_failures == MAX_CONSECUTIVE_INIT_FAILURES:
@@ -398,21 +493,37 @@ class PoolManager:
         task_id = self._next_task_id
         self._next_task_id += 1
 
+        # 只在**存活**的 worker 中挑负载最小的一个，任务直接投到它自己的队列
+        # （共享队列时代"归属"只是猜测，任务可能落到别的 worker 上）
+        candidates = [
+            (wid, info) for wid, info in self.workers.items()
+            if info.process.is_alive() and info.task_queue is not None
+        ]
+        if not candidates:
+            self._next_task_id -= 1
+            return {"ErrorId": "-1", "Error": "No alive worker available"}
+
+        def _load(item):
+            wid, info = item
+            qsize = 0
+            try:
+                qsize = info.task_queue.qsize()
+            except Exception:
+                pass
+            return self._worker_task_counts.get(wid, 0) + qsize
+
+        assigned_worker, worker_info = min(candidates, key=_load)
+
         future = asyncio.Future()
         self._pending[task_id] = future
         self._last_activity_time = time.time()
 
-        # P0-1: 轮询分配任务到空闲 worker（task_count 最低者）以支持 scale_down
-        # 注意：多 worker 时选中的 worker 可能还在处理上一个任务，scale_down 仍需检查 task_count
-        workers_by_count = sorted(self.workers.keys(), key=lambda wid: self._worker_task_counts.get(wid, 0))
-        assigned_worker = workers_by_count[0] if workers_by_count else -1
         self._pending_task_workers[task_id] = assigned_worker
-        if assigned_worker >= 0:
-            self._worker_task_counts[assigned_worker] = self._worker_task_counts.get(assigned_worker, 0) + 1
+        self._worker_task_counts[assigned_worker] = self._worker_task_counts.get(assigned_worker, 0) + 1
 
         task = Task(id=task_id, method=method, args=args, kwargs=kwargs)
         loop = asyncio.get_event_loop()
-        await loop.run_in_executor(None, self.task_queue.put, task)
+        await loop.run_in_executor(None, worker_info.task_queue.put, task)
 
         try:
             result = await asyncio.wait_for(future, timeout=_timeout)
@@ -421,10 +532,13 @@ class PoolManager:
             return {"ErrorId": "-2", "Error": f"Task {method} timeout"}
         finally:
             self._pending.pop(task_id, None)
-            # P0-1: 如果 future 已从 _pending 移除（超时），对应 worker 的计数仍需清理
-            self._pending_task_workers.pop(task_id, None)
-            if assigned_worker >= 0:
-                self._worker_task_counts[assigned_worker] = max(0, self._worker_task_counts.get(assigned_worker, 1) - 1)
+            # 结果回路已经处理过的任务（映射已被它取走）不再重复扣减，
+            # 否则同一个任务会被扣两次，计数提前归零 → 误判 worker 空闲
+            owner = self._pending_task_workers.pop(task_id, None)
+            if owner is not None and owner >= 0:
+                self._worker_task_counts[owner] = max(
+                    0, self._worker_task_counts.get(owner, 1) - 1
+                )
 
     async def _result_loop(self):
         """在 asyncio 事件循环中处理 result_queue"""
@@ -448,8 +562,8 @@ class PoolManager:
                     future.set_exception(Exception(result.error))
             # P0-1: 无论结果是否被正常处理，都需要清理 worker 任务计数
             wid = self._pending_task_workers.pop(result.id, None)
-            if wid is not None and wid >= 0:
-                self._worker_task_counts[wid] = max(0, self._worker_task_counts.get(wid, 1) - 1)
+            if wid is not None and wid >= 0 and wid in self._worker_task_counts:
+                self._worker_task_counts[wid] = max(0, self._worker_task_counts[wid] - 1)
 
             # 清理过期的 pending
             expired = [tid for tid, f in self._pending.items() if f.done()]
@@ -529,19 +643,31 @@ class PoolManager:
     async def scale_down(self):
         if len(self.workers) <= self.config.min_workers:
             return False
-        # P0-1: 只选择没有待处理任务的 worker（_worker_task_counts == 0）
+        # 只选择没有待处理任务的 worker（_worker_task_counts == 0）
         idle_workers = [wid for wid, info in self.workers.items() if self._worker_task_counts.get(wid, 0) == 0]
         if not idle_workers:
             self.logger.debug("scale_down 跳过: 所有 worker 仍有待处理任务")
             return False
         wid = idle_workers[0]
         info = self.workers[wid]
+        # 停止哨兵投到该 worker 自己的队列 → 只有它会退出
         try:
-            self.task_queue.put(None)
-        except:
+            if info.task_queue is not None:
+                info.task_queue.put(None)
+        except Exception:
             pass
-        info.process.join(timeout=3)
+        loop = asyncio.get_event_loop()
+        await loop.run_in_executor(None, lambda: info.process.join(timeout=3))
+        if info.process.is_alive():
+            # 没在 3s 内退出（还在处理任务）→ 强制结束，避免留下僵尸进程
+            try:
+                info.process.terminate()
+            except Exception:
+                pass
+            await loop.run_in_executor(None, lambda: info.process.join(timeout=2))
         self.workers.pop(wid, None)
         self._worker_task_counts.pop(wid, None)
+        self._spawned_at.pop(wid, None)
+        self._close_queue(info.task_queue)
         self.logger.info("Worker-%d 已缩容", wid)
         return True
