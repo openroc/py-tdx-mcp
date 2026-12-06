@@ -94,6 +94,47 @@ jobs:
           path: dist/
           if-no-files-found: error
 
+  exe:
+    name: 打包单文件 exe
+    runs-on: windows-latest
+    needs: test
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+          cache-dependency-path: pyproject.toml
+
+      - name: 安装依赖
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -m pip install --upgrade pip
+          python -m pip install . pyinstaller
+
+      # 通达信客户端与 TQ DLL 不进包：运行时从本机通达信安装目录加载
+      - name: 构建单文件 exe
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -m PyInstaller --clean --noconfirm pyinstaller.spec
+          ls -lh dist/
+
+      - name: 冒烟：exe --help
+        shell: bash
+        run: |
+          set -euo pipefail
+          ./dist/tdx-mcp.exe --help
+
+      - name: 上传 exe
+        uses: actions/upload-artifact@v4
+        with:
+          name: tdx-mcp-win-x64
+          path: dist/tdx-mcp.exe
+          if-no-files-found: error
+
   publish:
     name: 发布到 PyPI
     needs: build
