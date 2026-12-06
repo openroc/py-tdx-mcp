@@ -26,6 +26,9 @@ cd H:/code/node-tdx-mcp && python src/bin/mcp-test-all.py --host localhost --por
 
 # Windows 一键启动（仓库内脚本，日志写 %TEMP%\tdx_mcp_startup.log）
 scripts\start_tdx_mcp.cmd
+
+# 打包（sdist + wheel；产物在 dist/，已 gitignore）
+python -m build && twine check dist/*
 ```
 
 **Environment variables:**
@@ -193,6 +196,10 @@ python tests/stress_mcp.py --port 3100 --phases 0 --sustain 90 --sustain-conc 32
 **`get_market_updown_count` returns all zeros** — TQ `GetREPORTInStr` returns snapshot data directly without `ErrorId`/`Value` wrapping. The response is `{'ItemNum': '...', 'UpHome': '972', 'DownHome': '1308', ...}` — extract fields directly from the dict, not from nested `Value` or `Data` layers.
 
 **`TQ 工作池重新初始化失败，已达最大重试次数`** — the pool was rebuilt but TQ is still unusable. The log line above it states the reason (worker 初始化失败 / 探针失败). The health check then escalates to restarting the TdxW.exe client; if that also fails, check whether the client is logged in (GUI) and whether `tms_remote_*.py` connection files pile up in the TdxW directory.
+
+**入口 `tdx-mcp` 装上后什么都不干** — `[project.scripts]` 的 entry point 必须指向**同步**函数。
+`main()` 是 `async def`，直接把它写进 entry point 会只返回一个协程、什么都不执行
+（"coroutine was never awaited"）。同步包装在 `main.cli()`，entry point 指向它。
 
 **`import aiohttp` 报 `[ASN1: NOT_ENOUGH_DATA]`** — Windows 系统证书库里有一张结构损坏的证书，
 `ssl.create_default_context()` 抛 `SSLError`，而 aiohttp 在 **import 时**就会调用它 → 服务起不来。

@@ -31,6 +31,7 @@ Python 实现的 **通达信（TDX）MCP Server**：把 TQ 客户端 DLL 的行�
 - [架构](#架构)
 - [健壮性设计](#健壮性设计)
 - [测试](#测试)
+- [打包与发布](#打包与发布)
 - [已知限制](#已知限制)
 - [排障](#排障)
 - [目录结构](#目录结构)
@@ -327,6 +328,35 @@ python H:\code\node-tdx-mcp\src\bin\mcp-test-all.py --host localhost --port 3100
 
 ---
 
+## 打包与发布
+
+### 本地打包
+
+```bash
+python -m pip install build twine
+python -m build            # 产出 dist/*.whl 与 dist/*.tar.gz
+twine check dist/*
+pip install dist/py_tdx_mcp-0.1.0-py3-none-any.whl
+tdx-mcp --help             # 控制台入口
+```
+
+> 通达信客户端与 TQ DLL **不打包进产物**：服务在运行时从本机通达信安装目录加载
+> （路径见[配置](#配置)）。
+
+### CI（GitHub Actions）
+
+工作流：`.github/workflows/ci.yml`，三个 job：
+
+| job | 触发 | 内容 |
+|---|---|---|
+| `test` | push / PR | Windows + Python 3.10/3.11/3.12 跑 `pytest tests`（CI 上没有通达信客户端，需要实调服务的一致性用例会自行跳过，只看 schema/文档的部分照常运行） |
+| `build` | push / PR | `python -m build` → `twine check` → 装一遍 wheel 验证 `tdx-mcp` 入口 → 上传 `dist/` 为 workflow artifact |
+| `publish` | 推 `v*` tag | 把 artifact 发布到 PyPI（**Trusted Publishing / OIDC**，无需存 API token；需先在 PyPI 项目页把本仓库的该 workflow 配成 trusted publisher） |
+
+发布前记得先改 `pyproject.toml` 里的 `version`（PyPI 不允许重复版本号）。
+
+---
+
 ## 已知限制
 
 - **上游 18 个交易/委托类接口未实现**（`order_stock`、`query_stock_positions`、
@@ -379,6 +409,7 @@ py-tdx-mcp/
 │   ├── README.md        # 文档索引与实现状态
 │   ├── COMPARISON.md    # 与上游文档 / Node 版的差异
 │   └── API_TEST_REPORT.md
+├── .github/workflows/ci.yml   # CI：测试 + 打包（sdist/wheel）+ 发版
 ├── scripts/start_tdx_mcp.cmd
 ├── tests/
 │   ├── mcp_api_specs.py     # 逐接口规格 + 已知偏差表
