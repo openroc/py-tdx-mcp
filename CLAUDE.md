@@ -33,7 +33,7 @@ scripts\start_tdx_mcp.cmd
 - `TDX_TDXW_PATH` — explicit path to `TdxW.exe` (overrides `TDX_DLL_PATH`)
 - `TDX_PORT` — default port(s), comma-separated (default: 3100)
 - `TDX_HOST` — bind host (default: 0.0.0.0)
-- `TDX_MIN_WORKERS` / `TDX_MAX_WORKERS` — worker pool size (default: 2/8)
+- `TDX_MIN_WORKERS` / `TDX_MAX_WORKERS` — worker pool size (default: 2/4)
 - `MCP_AUTH_TOKEN` — optional Bearer token for API auth
 
 **Config file (auto-discovered):**
@@ -123,6 +123,16 @@ HTTP POST /mcp → handle_mcp() → route_tool_call()
   `get_market_data`）；worker 预热的 `get_market_data` 也要显式 `timeout=10000`。
 - **扩容看持续积压，不看瞬时采样**：`_scaling_loop()` 要求"满负荷"连续 2 次（10s）才扩容；积压达到 worker 数的
   2 倍视为过载则立即扩容；空池（`n_workers == 0`）不扩容，否则会不停白起注定失败的 worker。
+- **只把任务派发给"已就绪"的 worker**：worker 刚 spawn 时还没完成 TQ 初始化（可能马上失败退出）。把任务投给
+  未就绪的 worker，它初始化失败退出时**在途请求一起死**（2026-12-06 压测实测：扩容时新 worker 的
+  `InitConnect` 被客户端拒绝 → 4 个请求报"Worker-N 已退出"）。`_init_watch_loop()` 是 `init_queue` 的唯一
+  读者，维护 `_worker_ready` 就绪集合；`_wait_worker_init()` 读它整理的状态表，不与它抢队列。
+- **只有外部请求算"用户活动"**：`submit()` 里 `_internal=True` 的任务（健康检查探针、池内探针）**不**刷新
+  `_last_activity_time`。否则内部探针每 30s 就把空闲计时器清零，池永远等不到空闲、**永远不缩容**
+  （2026-12-06 压测实测：压测结束 90s 后仍停在 8 个 worker）。伸缩循环里也不再刷新活动时间
+  （`n_pending == 0` 已经能覆盖"还有在途请求"的情况）。
+- **初始化失败后要退避**：客户端拒绝新连接（`InitConnect` 返回ID小于0）说明它已经吃不下了，
+  此时继续扩容只会继续撞墙。`SCALE_UP_BACKOFF = 60s`：初始化失败后 60s 内不扩容。
 
 **Blocking calls:**
 - Anything that blocks (PowerShell/subprocess in `monitor.py`, `process.join()` in `pool.py`) must run through
@@ -142,6 +152,23 @@ HTTP POST /mcp → handle_mcp() → route_tool_call()
   `[W-<pid>]`. The log channel is closed last in `stop()` so shutdown messages are flushed too.
 - The worker's log level follows `--log-level` (`config.log_level`); records below the level are dropped by the parent.
 
+## 并发能力（2026-12-06 压测实测）
+
+压测脚本：`%TEMP%\opencode\stress_mcp.py`（httpx 版；`import aiohttp` 在本机会被坏证书库打断），
+阶梯并发 1/4/8/16/32/64（每阶段 200 请求）+ 持续压测（并发 32、90s）。
+
+| 指标 | 结果 |
+|---|---|
+| 阶梯并发 1~64 | **0 失败**；吞吐 ~52 rps 封顶，p50 随并发线性上升（35ms@1 → 1094ms@64） |
+| 持续压测 32 并发 / 90s | 5304 请求 **0 失败**，55.7 rps，p50 536ms / p99 709ms / max 1.0s |
+| 崩溃 | 无（服务未崩溃、worker 无异常退出、日志无 ERROR/WARNING） |
+| 内存 | 主进程 ~47MB + 每 worker ~45MB（4 worker 时合计 ~230MB） |
+| 弹性伸缩 | 压力下 2→4（`max_workers` 上限），空闲 30s 后自动缩回 2 ✓ |
+
+**瓶颈在 TdxW 客户端，不在池**：固定 worker 数对照（同一客户端、并发 8、30s）
+2→51 rps、4→64 rps、6→59 rps —— 4 个 worker 见顶，再加反而变慢，且客户端会拒绝更多连接
+（`InitConnect` 返回ID小于0）。因此 `max_workers` 默认值定为 4。
+
 ## Common Issues
 
 **`Worker DLL load failed: [WinError 87]`** — `dll_path` is empty or invalid. Must point to `TdxW.exe`. The DLL path cannot be a directory; it must be the `.exe` file itself.
@@ -153,3 +180,9 @@ HTTP POST /mcp → handle_mcp() → route_tool_call()
 **`get_market_updown_count` returns all zeros** — TQ `GetREPORTInStr` returns snapshot data directly without `ErrorId`/`Value` wrapping. The response is `{'ItemNum': '...', 'UpHome': '972', 'DownHome': '1308', ...}` — extract fields directly from the dict, not from nested `Value` or `Data` layers.
 
 **`TQ 工作池重新初始化失败，已达最大重试次数`** — the pool was rebuilt but TQ is still unusable. The log line above it states the reason (worker 初始化失败 / 探针失败). The health check then escalates to restarting the TdxW.exe client; if that also fails, check whether the client is logged in (GUI) and whether `tms_remote_*.py` connection files pile up in the TdxW directory.
+
+**`import aiohttp` 报 `[ASN1: NOT_ENOUGH_DATA]`** — Windows 系统证书库里有一张结构损坏的证书，
+`ssl.create_default_context()` 抛 `SSLError`，而 aiohttp 在 **import 时**就会调用它 → 服务起不来。
+`py_tdx_mcp/__init__.py` 已内置容错补丁（降级为忽略系统信任库；本服务只提供明文 HTTP，不校验证书链），
+补丁必须**随包安装**且早于 `import aiohttp` 生效，所以不能再依赖仓库根目录的 `ssl_patch.py`。
+若要用其它 Python 跑压测脚本，注意同样会被这条卡住（改用 `httpx`/`requests`）。
