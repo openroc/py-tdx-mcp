@@ -5,6 +5,7 @@
 import asyncio
 import json
 import logging
+import re
 import time
 from aiohttp import web
 
@@ -377,6 +378,25 @@ def _filter_value_fields(raw: dict, field_list: list) -> dict:
     return out
 
 
+def _pick_list_type(args: dict, canonical: str, default: int = 0) -> int:
+    """读取 list_type / listType（两种写法都接受，canonical 优先）。
+
+    上游文档用蛇形 `list_type`，本地 MCP 历史上用驼峰 `listType`
+    （见 COMPARISON §1.1）。两种都读，避免"按文档传了 list_type 却被静默忽略、
+    悄悄取默认值 0"这种坑。
+    """
+    alias = "list_type" if canonical == "listType" else "listType"
+    for key in (canonical, alias):
+        value = args.get(key)
+        if value is None:
+            continue
+        try:
+            return int(value)
+        except (TypeError, ValueError):
+            return default
+    return default
+
+
 def _extract_dates(results: dict) -> list:
     """从各股票的原始 K 线结果中提取日期列表。
 
@@ -409,6 +429,12 @@ def _extract_dates(results: dict) -> list:
 VALID_PERIODS = {"5m", "15m", "30m", "1h", "1d", "1w", "1mon", "1m", "10m", "45d", "1q", "1y"}
 # TQ DLL 仅支持这三种周期的历史数据下载（其它周期由这三种生成）
 VALID_KLINE_PERIODS = {"1d", "1m", "5m"}
+# 复权类型（见 docs/mcp-api/get_market_data.md）：none=不复权, front=前复权, back=后复权
+VALID_DIVIDEND_TYPES = {"none", "front", "back"}
+# 证券代码格式：6 位数字 + 交易所后缀（.SH/.SZ/.BJ）
+STOCK_CODE_RE = re.compile(r"^\d{6}\.(SH|SZ|BJ)$", re.IGNORECASE)
+# 参数错误统一用这个 ErrorId（与周期校验保持一致）
+ERR_INVALID_PARAM = "-5"
 
 
 async def handle_mcp(request):
@@ -502,19 +528,38 @@ async def route_tool_call(pool: PoolManager, name: str, args: dict) -> dict:
             }
 
         # dividend_type: none=10, front=1, back=2 (as per tqcenter.py)
+        # 文档只允许 none/front/back；非法值不再静默回落成 0（实测 DLL 根本不区分）
+        dt_text = str(dividend_type).strip().lower()
+        if dt_text and dt_text not in VALID_DIVIDEND_TYPES:
+            return {
+                "ErrorId": ERR_INVALID_PARAM,
+                "Error": f"复权类型错误：{dividend_type}（支持 {', '.join(sorted(VALID_DIVIDEND_TYPES))}）",
+            }
         dt_map = {"none": 10, "front": 1, "back": 2}
-        dt = dt_map.get(str(dividend_type).lower(), 0)
+        dt = dt_map.get(dt_text or "none", 10)
         count = int(count) if isinstance(count, (int, float)) else -1
 
         results = {}
         errors = {}
         for code in stock_list:
+            # 代码格式先本地校验：省掉一次必然失败的 DLL 调用，也给出能看懂的错误
+            if not STOCK_CODE_RE.match(str(code)):
+                errors[code] = "股票代码格式错误：应为 6 位数字 + .SH/.SZ/.BJ（如 688318.SH）"
+                continue
             r = await pool.submit("get_market_data", code, start_time, end_time, period, dt, count)
             if isinstance(r, dict) and r.get("ErrorId") == "0":
                 results[code] = _filter_fields(r, field_list)
             else:
                 errors[code] = (r.get("Error") if isinstance(r, dict) else None) or "未知错误"
         if not results and errors:
+            if len(errors) == len(stock_list) and all(
+                "股票代码格式错误" in msg for msg in errors.values()
+            ):
+                return {
+                    "ErrorId": ERR_INVALID_PARAM,
+                    "Error": "股票代码格式错误：应为 6 位数字 + .SH/.SZ/.BJ（如 688318.SH）",
+                    "Errors": errors,
+                }
             return {"ErrorId": "-7", "Error": "所有股票行情获取失败", "Errors": errors}
         out = {"ErrorId": "0", "Data": results}
         if errors:
@@ -549,8 +594,20 @@ async def route_tool_call(pool: PoolManager, name: str, args: dict) -> dict:
         return {"ErrorId": "0", "Data": data}
 
     # get_stock_list
+    # 文档的 market 是数字市场代码（0/1/5/6/.../103，见 get_stock_list.md）：
+    # 传非数字时 DLL 不报错，而是静默返回一份固定的小列表（实测 9 条），
+    # 这里直接拦下来报错，免得调用方拿到不明所以的数据。
     if name == "get_stock_list":
-        return _normalize_response(name, await pool.submit("get_stock_list", args.get("market", ""), args.get("list_type", 0)))
+        market = str(args.get("market", "")).strip()
+        if not market.isdigit():
+            return {
+                "ErrorId": ERR_INVALID_PARAM,
+                "Error": "market 必须是数字市场代码（见 get_stock_list.md，"
+                         "如 5=所有A股、10=所有板块指数、50=沪深A股）",
+            }
+        return _normalize_response(name, await pool.submit("get_stock_list",
+                                  market,
+                                  _pick_list_type(args, "list_type")))
 
     # get_trading_calendar
     if name == "get_trading_calendar":
@@ -596,14 +653,14 @@ async def route_tool_call(pool: PoolManager, name: str, args: dict) -> dict:
 
     # get_sector_list
     if name == "get_sector_list":
-        return await pool.submit("get_sector_list", args.get("listType", 0))
+        return await pool.submit("get_sector_list", _pick_list_type(args, "listType"))
 
     # get_stock_list_in_sector
     if name == "get_stock_list_in_sector":
         return _normalize_response(name, await pool.submit("get_stock_list_in_sector",
                                   args.get("blockCode", ""),
                                   args.get("blockType", 0),
-                                  args.get("listType", 0)))
+                                  _pick_list_type(args, "listType")))
 
     # get_stock_info
     if name == "get_stock_info":
@@ -734,11 +791,29 @@ async def route_tool_call(pool: PoolManager, name: str, args: dict) -> dict:
         return await pool.submit("get_relation", args.get("stockCode", ""))
 
     # get_gb_info
+    # 文档：count 不能小于 1，且 date_list 的有效数据个数须不小于 count。
+    # 不校验时 DLL 会自己补数据（dateList 1 条 + count 2 → 返回 2 行），
+    # 语义与文档不符，这里提前报错。
     if name == "get_gb_info":
+        date_list = args.get("dateList", [])
+        count = args.get("count", 1)
+        try:
+            count = int(count)
+        except (TypeError, ValueError):
+            return {"ErrorId": ERR_INVALID_PARAM, "Error": f"count 必须是整数：{count}"}
+        if count < 1:
+            return {"ErrorId": ERR_INVALID_PARAM, "Error": f"count 不能小于 1（当前 {count}）"}
+        if not isinstance(date_list, list) or not date_list:
+            return {"ErrorId": ERR_INVALID_PARAM, "Error": "dateList 不能为空"}
+        if len(date_list) < count:
+            return {
+                "ErrorId": ERR_INVALID_PARAM,
+                "Error": f"dateList 的有效数据个数（{len(date_list)}）不能小于 count（{count}）",
+            }
         return await pool.submit("get_gb_info",
                                   args.get("stockCode", ""),
-                                  args.get("dateList", []),
-                                  args.get("count", 1))
+                                  date_list,
+                                  count)
 
     # refresh_cache
     # TQ DLL 只提供 ReFreshCacheAll（全量刷新），market / force 无对应底层能力，接收但忽略；
