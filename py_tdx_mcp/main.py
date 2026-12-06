@@ -84,13 +84,14 @@ class HealthCheckLoop:
                     logger.debug("Health check skipped: pool reinitializing")
                     continue
 
+                if not self.pool._bootstrap_done:
+                    # 首次建池由启动流程负责（它自己会退避重试），健康检查不要插手
+                    logger.debug("Health check skipped: pool bootstrap in progress")
+                    continue
+
                 if not self.pool._running:
                     # 池停摆：不能直接跳过——否则池一旦不可用，健康检查永远不工作，
                     # 服务器会"进程活着但服务已死"。
-                    if not self.pool._bootstrap_done:
-                        # 首次建池由启动流程负责，避免并发重建
-                        logger.debug("Health check skipped: pool bootstrap in progress")
-                        continue
                     if now - self._last_reinit_time < self._reinit_cooldown:
                         logger.debug(
                             "Health check skipped: pool not running, reinit cooling down (%.0fs remaining)",
@@ -765,6 +766,10 @@ async def _bootstrap_pool(pool, monitor, wait_timeout: float = 300.0):
     旧行为：服务器一启动就建池，而客户端此时通常还没启动/没登录，
     worker 初始化必然失败一次，随后健康检查再重建一次（并打断在途请求）。
     新行为：先等客户端就绪，再用 reinitialize() 建池（内部带探针校验）。
+
+    注意："客户端进程在跑"≠"TQ 可以连接"——通达信启动后 DLL 握手可能还要
+    几十秒（实测约 90s）。因此建池不是一次性的：失败后按退避间隔重试，
+    直到探针通过或超过总期限，避免留下一个"进程活着但服务已死"的池。
     """
     logger = logging.getLogger("tdx")
     deadline = time.time() + wait_timeout
@@ -776,12 +781,28 @@ async def _bootstrap_pool(pool, monitor, wait_timeout: float = 300.0):
         else:
             logger.warning("等待 TdxW.exe 客户端就绪超时（%.0fs），仍尝试建立工作池", wait_timeout)
 
-        ok = await pool.reinitialize()
+        # 建池阶段独立计时：等客户端可能已经耗掉大部分 wait_timeout
+        build_deadline = time.time() + wait_timeout
+        attempt = 0
+        while True:
+            attempt += 1
+            ok = await pool.reinitialize()
+            if ok:
+                logger.info("TQ 工作池已就绪（探针通过）")
+                break
+            if time.time() >= build_deadline:
+                logger.error(
+                    "TQ 工作池建立失败，已重试 %d 次且超过 %.0fs 期限，等待健康检查或监控流程重试",
+                    attempt, wait_timeout,
+                )
+                break
+            delay = min(5.0 * attempt, 20.0)
+            logger.warning(
+                "TQ 工作池尚未就绪（第 %d 次尝试失败），%.0fs 后重试（客户端可能仍在初始化）",
+                attempt, delay,
+            )
+            await asyncio.sleep(delay)
         pool._bootstrap_done = True
-        if ok:
-            logger.info("TQ 工作池已就绪（探针通过）")
-        else:
-            logger.error("TQ 工作池建立失败，等待健康检查或监控流程重试")
     except asyncio.CancelledError:
         raise
     except Exception as e:

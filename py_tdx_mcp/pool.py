@@ -269,9 +269,11 @@ class PoolManager:
 
     async def _probe_healthy(self) -> tuple[bool, str]:
         """用一次真实的 DLL 调用验证池是否真的可用（不能只看进程存活）。"""
+        # 显式给 DLL 层设短超时：TQ 挂死时调用会一直占着 worker，
+        # 默认 60s 的超时会让 worker 被"假死"调用长期占住（池越小越致命）。
         try:
             result = await self.submit(
-                "get_trading_calendar", "SH", "", "", 5,
+                "get_trading_calendar", "SH", "", "", 5, 8000,
                 _timeout=self._probe_timeout, _internal=True,
             )
         except Exception as e:
@@ -282,7 +284,7 @@ class PoolManager:
         primary_err = result.get("ErrorId")
         try:
             fallback = await self.submit(
-                "get_market_data", "000001.SH", "", "", "1d", 0, 1,
+                "get_market_data", "000001.SH", "", "", "1d", 0, 1, 5000,
                 _timeout=self._probe_timeout, _internal=True,
             )
         except Exception as e:
@@ -487,11 +489,12 @@ class PoolManager:
         """等待池可以接收任务。
 
         建池要等客户端就绪（可能几十秒），这期间的请求应该等待而不是立刻失败。
-        外部请求还要等重建结束（重建期间不接受新任务）。
+        外部请求还要等重建结束（重建期间不接受新任务），
+        以及首次建池彻底完成（半成品池不应受理外部请求）。
         """
         deadline = time.monotonic() + timeout
         while True:
-            if self._running and (internal or not self._reinitializing):
+            if self._running and (internal or (not self._reinitializing and self._bootstrap_done)):
                 return True
             if time.monotonic() >= deadline:
                 return False
@@ -499,7 +502,10 @@ class PoolManager:
 
     async def submit(self, method: str, *args, _timeout: int = 30, _internal: bool = False, **kwargs) -> dict:
         deadline = time.monotonic() + _timeout
-        if not self._running or (self._reinitializing and not _internal):
+        # 首次建池未完成时，外部请求一律等待：半成品池（进程活着但 TQ 没连上）
+        # 受理请求只会得到一堆失败，不如等到建池真正完成。
+        pending_bootstrap = not _internal and not self._bootstrap_done
+        if not self._running or (self._reinitializing and not _internal) or pending_bootstrap:
             if self._bootstrap_done:
                 # 池已经建过：重建/停止期间快速失败（保持原有语义）
                 if not self._running:
@@ -631,7 +637,8 @@ class PoolManager:
                     continue
                 n_workers = len(self.workers)
                 n_pending = len(self._pending)
-                if n_pending >= n_workers and n_workers < self.config.max_workers:
+                if n_workers > 0 and n_pending >= n_workers and n_workers < self.config.max_workers:
+                    # n_workers > 0：空池时扩容只会白起一批注定失败的 worker
                     added = await self.scale_up()
                     if added:
                         self.logger.info("弹性扩容: worker=%d→%d, pending=%d", n_workers, n_workers + 1, n_pending)

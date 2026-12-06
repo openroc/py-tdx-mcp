@@ -23,6 +23,9 @@ tdx-mcp --port 3100
 
 # Run acceptance tests (against node-tdx-mcp test suite)
 cd H:/code/node-tdx-mcp && python src/bin/mcp-test-all.py --host localhost --port 3100
+
+# Windows 一键启动（仓库内脚本，日志写 %TEMP%\tdx_mcp_startup.log）
+scripts\start_tdx_mcp.cmd
 ```
 
 **Environment variables:**
@@ -111,6 +114,13 @@ HTTP POST /mcp → handle_mcp() → route_tool_call()
   never built against a not-yet-ready client. Readiness means "the client process is running and no GUI login is
   pending" — **not** "a login succeeded in this process" (the client may have been logged in long before we started).
   `pool._bootstrap_done` marks that first build; the monitor skips its own rebuild until then.
+- **"客户端进程在跑" ≠ "TQ 可连接"**：通达信启动后 DLL 握手实测还要 ~90s。因此 `_bootstrap_pool()` 不是一次性的，
+  失败后按 5s→20s 的退避重试（独立于"等客户端"的期限），直到探针通过或超过期限。
+  建池未完成时（`_bootstrap_done == False`）**外部请求一律等待**（`PoolManager.submit()` 门控），
+  半成品池（进程活着但 TQ 没连上）只会被健康检查/监控的内部探针使用。
+- **探针必须给 DLL 层设短超时**（`get_trading_calendar` 8s、`get_market_data` 5s）：TQ 挂死时调用会一直占着
+  worker，默认 60s 超时会让小池被"假死"调用占满。
+- **空池不扩容**：`_scaling_loop()` 的扩容条件带 `n_workers > 0`，否则空池会不停白起注定失败的 worker。
 
 **Blocking calls:**
 - Anything that blocks (PowerShell/subprocess in `monitor.py`, `process.join()` in `pool.py`) must run through
