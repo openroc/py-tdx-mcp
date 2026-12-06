@@ -333,27 +333,39 @@ python H:\code\node-tdx-mcp\src\bin\mcp-test-all.py --host localhost --port 3100
 ### 本地打包
 
 ```bash
+# 1) Python 包（sdist + wheel）
 python -m pip install build twine
 python -m build            # 产出 dist/*.whl 与 dist/*.tar.gz
 twine check dist/*
-pip install dist/py_tdx_mcp-0.1.0-py3-none-any.whl
+pip install dist/py_tdx_mcp-1.0.6-py3-none-any.whl
 tdx-mcp --help             # 控制台入口
+
+# 2) 单文件 exe（给没装 Python 的同事用）
+python -m pip install pyinstaller
+pyinstaller --clean --noconfirm pyinstaller.spec
+# 产出 dist/tdx-mcp.exe（约 9 MB，含 Python 运行时）
+dist\tdx-mcp.exe --port 3100
 ```
 
 > 通达信客户端与 TQ DLL **不打包进产物**：服务在运行时从本机通达信安装目录加载
 > （路径见[配置](#配置)）。
+>
+> exe 的入口是 `scripts/pyinstaller_entry.py`：冻结后 `multiprocessing` 的 spawn
+> 子进程（worker 池）会重跑入口脚本，所以那里必须先调 `multiprocessing.freeze_support()`。
 
 ### CI（GitHub Actions）
 
-工作流：`.github/workflows/ci.yml`，三个 job：
+工作流：`.github/workflows/ci.yml`，四个 job：
 
 | job | 触发 | 内容 |
 |---|---|---|
 | `test` | push / PR | Windows + Python 3.10/3.11/3.12 跑 `pytest tests`（CI 上没有通达信客户端，需要实调服务的一致性用例会自行跳过，只看 schema/文档的部分照常运行） |
 | `build` | push / PR | `python -m build` → `twine check` → 装一遍 wheel 验证 `tdx-mcp` 入口 → 上传 `dist/` 为 workflow artifact |
+| `exe` | push / PR | `pyinstaller pyinstaller.spec` → `tdx-mcp.exe --help` 冒烟 → 上传 `tdx-mcp-win-x64` artifact |
 | `publish` | 推 `v*` tag | 把 artifact 发布到 PyPI（**Trusted Publishing / OIDC**，无需存 API token；需先在 PyPI 项目页把本仓库的该 workflow 配成 trusted publisher） |
 
-发布前记得先改 `pyproject.toml` 里的 `version`（PyPI 不允许重复版本号）。
+发布前记得先改 `pyproject.toml` 里的 `version`（PyPI 不允许重复版本号）；发 tag 前
+先确认 `py_tdx_mcp/__init__.py` 的 `__version__` 与之一致（MCP `serverInfo` 用的是它）。
 
 ---
 
@@ -411,6 +423,8 @@ py-tdx-mcp/
 │   └── API_TEST_REPORT.md
 ├── .github/workflows/ci.yml   # CI：测试 + 打包（sdist/wheel）+ 发版
 ├── scripts/start_tdx_mcp.cmd
+├── scripts/pyinstaller_entry.py   # PyInstaller 冻结入口（含 freeze_support）
+├── pyinstaller.spec               # 单文件 exe 打包配置
 ├── tests/
 │   ├── mcp_api_specs.py     # 逐接口规格 + 已知偏差表
 │   ├── test_mcp_api_docs.py # 文档一致性用例

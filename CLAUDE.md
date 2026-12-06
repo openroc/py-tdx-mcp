@@ -201,6 +201,12 @@ python tests/stress_mcp.py --port 3100 --phases 0 --sustain 90 --sustain-conc 32
 `main()` 是 `async def`，直接把它写进 entry point 会只返回一个协程、什么都不执行
 （"coroutine was never awaited"）。同步包装在 `main.cli()`，entry point 指向它。
 
+**冻结成 exe 后 worker 起不来** — 冻结模式下 `multiprocessing` 的 spawn 子进程会重跑
+入口脚本，必须先调 `multiprocessing.freeze_support()`（见 `scripts/pyinstaller_entry.py`），
+否则子进程报 "An attempt has been made to start a new process before the current process
+has finished its bootstrapping phase"。另：包内 `_patch_console_encoding()` 把
+stdout/stderr 改成 UTF-8，否则英文 Windows（cp437）上打印中文会 UnicodeEncodeError。
+
 **`import aiohttp` 报 `[ASN1: NOT_ENOUGH_DATA]`** — Windows 系统证书库里有一张结构损坏的证书，
 `ssl.create_default_context()` 抛 `SSLError`，而 aiohttp 在 **import 时**就会调用它 → 服务起不来。
 `py_tdx_mcp/__init__.py` 已内置容错补丁（降级为忽略系统信任库；本服务只提供明文 HTTP，不校验证书链），
