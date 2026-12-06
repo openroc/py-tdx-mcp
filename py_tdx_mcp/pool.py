@@ -64,7 +64,7 @@ class PoolManager:
         self._worker_task_counts: dict[int, int] = {}     # worker_id -> pending task count
         self._reinit_lock = asyncio.Lock()  # P1-1: prevent concurrent reinitialize
         self._init_wait_timeout = 20.0   # 等待 worker 上报初始化结果的上限（秒）
-        self._probe_timeout = 30        # 健康探针调用超时（秒）
+        self._probe_timeout = 15        # 健康探针调用超时（秒）
 
     async def start(self):
         if self._running:
@@ -181,7 +181,8 @@ class PoolManager:
         """用一次真实的 DLL 调用验证池是否真的可用（不能只看进程存活）。"""
         try:
             result = await self.submit(
-                "get_trading_calendar", "SH", "", "", 5, _timeout=self._probe_timeout
+                "get_trading_calendar", "SH", "", "", 5,
+                _timeout=self._probe_timeout, _internal=True,
             )
         except Exception as e:
             return False, f"探针异常: {e}"
@@ -191,7 +192,8 @@ class PoolManager:
         primary_err = result.get("ErrorId")
         try:
             fallback = await self.submit(
-                "get_market_data", "000001.SH", "", "", "1d", 0, 1, _timeout=self._probe_timeout
+                "get_market_data", "000001.SH", "", "", "1d", 0, 1,
+                _timeout=self._probe_timeout, _internal=True,
             )
         except Exception as e:
             return False, f"探针异常: {e}"
@@ -226,42 +228,46 @@ class PoolManager:
         """
         self.logger.info("正在重新初始化 TQ 工作池...")
         last_reason = "未知原因"
-        for attempt in range(max_retries):
-            await self.stop()
-            self._cleanup_stale_conn_files()
-            await asyncio.sleep(0.5)
-            self._drain_queue(self.task_queue)
-            self._drain_queue(self.result_queue)
-            self._drain_queue(self.init_queue)
-            await self.start()
+        self._reinitializing = True
+        try:
+            for attempt in range(max_retries):
+                await self.stop()
+                self._cleanup_stale_conn_files()
+                await asyncio.sleep(0.5)
+                self._drain_queue(self.task_queue)
+                self._drain_queue(self.result_queue)
+                self._drain_queue(self.init_queue)
+                await self.start()
 
-            new_ids = list(self.workers.keys())
-            status = await self._wait_worker_init(new_ids)
-            failed = {wid: msg for wid, (ok, msg) in status.items() if not ok}
-            self._prune_dead_workers()
-            alive = sum(1 for info in self.workers.values() if info.process.is_alive())
+                new_ids = list(self.workers.keys())
+                status = await self._wait_worker_init(new_ids)
+                failed = {wid: msg for wid, (ok, msg) in status.items() if not ok}
+                self._prune_dead_workers()
+                alive = sum(1 for info in self.workers.values() if info.process.is_alive())
 
-            if failed:
-                last_reason = "; ".join(f"Worker-{wid}: {msg}" for wid, msg in failed.items())
-                self.logger.warning(
-                    "TQ 池重试 %d/%d: worker 初始化失败 -> %s", attempt + 1, max_retries, last_reason
-                )
-            elif alive < self.config.min_workers:
-                last_reason = f"仅 {alive}/{self.config.min_workers} worker 存活"
-                self.logger.warning("TQ 池重试 %d/%d: %s", attempt + 1, max_retries, last_reason)
-            else:
-                ok, detail = await self._probe_healthy()
-                if ok:
-                    self._consecutive_init_failures = 0
-                    self.logger.info(
-                        "TQ 工作池重新初始化成功（重试 %d/%d，探针: %s）",
-                        attempt + 1, max_retries, detail,
+                if failed:
+                    last_reason = "; ".join(f"Worker-{wid}: {msg}" for wid, msg in failed.items())
+                    self.logger.warning(
+                        "TQ 池重试 %d/%d: worker 初始化失败 -> %s", attempt + 1, max_retries, last_reason
                     )
-                    return True
-                last_reason = f"探针失败（{detail}）"
-                self.logger.warning("TQ 池重试 %d/%d: %s", attempt + 1, max_retries, last_reason)
+                elif alive < self.config.min_workers:
+                    last_reason = f"仅 {alive}/{self.config.min_workers} worker 存活"
+                    self.logger.warning("TQ 池重试 %d/%d: %s", attempt + 1, max_retries, last_reason)
+                else:
+                    ok, detail = await self._probe_healthy()
+                    if ok:
+                        self._consecutive_init_failures = 0
+                        self.logger.info(
+                            "TQ 工作池重新初始化成功（重试 %d/%d，探针: %s）",
+                            attempt + 1, max_retries, detail,
+                        )
+                        return True
+                    last_reason = f"探针失败（{detail}）"
+                    self.logger.warning("TQ 池重试 %d/%d: %s", attempt + 1, max_retries, last_reason)
 
-            await asyncio.sleep(retry_delay)
+                await asyncio.sleep(retry_delay)
+        finally:
+            self._reinitializing = False
 
         self.logger.error("TQ 工作池重新初始化失败，已达最大重试次数: %s", last_reason)
         return False
@@ -313,12 +319,22 @@ class PoolManager:
 
     async def _watchdog_tick(self):
         """一次巡检：剔除死 worker，必要时补充"""
+        if self._reinitializing:
+            # 重建期间由 reinitialize 统一管理 worker，巡检不要插手
+            return
         now = time.time()
         dead = [wid for wid, info in self.workers.items() if not info.process.is_alive()]
+
+        # P1-4: 只要"存活且已过宽限期"的 worker 数量达标，就复位连续失败计数
+        # （不再要求"完全没有死 worker"，否则一次无关崩溃就会让计数一直挂着）
+        healthy = sum(
+            1 for wid, info in self.workers.items()
+            if info.process.is_alive() and now - self._spawned_at.get(wid, now) > SPAWN_GRACE
+        )
+        if healthy >= self.config.min_workers:
+            self._consecutive_init_failures = 0
+
         if not dead:
-            # 池里 worker 都活着且已过宽限期 → 复位连续失败计数
-            if len(self.workers) >= self.config.min_workers:
-                self._consecutive_init_failures = 0
             return
 
         for wid in dead:
@@ -372,10 +388,11 @@ class PoolManager:
             self._pending_task_workers.pop(tid, None)
             self._pending.pop(tid, None)
 
-    async def submit(self, method: str, *args, _timeout: int = 30, **kwargs) -> dict:
+    async def submit(self, method: str, *args, _timeout: int = 30, _internal: bool = False, **kwargs) -> dict:
         if not self._running:
             return {"ErrorId": "-1", "Error": "Pool not running"}
-        if self._reinitializing:
+        if self._reinitializing and not _internal:
+            # 重建期间不接受外部请求（探针用 _internal 旁路）
             return {"ErrorId": "-1", "Error": "Pool reinitializing, try again later"}
 
         task_id = self._next_task_id

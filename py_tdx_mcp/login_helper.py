@@ -91,6 +91,12 @@ class TdxLoginHelper:
             self._pending = False
             self._succeeded = True
 
+    def mark_abandoned(self):
+        """Give up on GUI login (retries exhausted) — pending cleared, not succeeded."""
+        with self._lock:
+            self._pending = False
+            self._succeeded = False
+
     def reset(self):
         """Full reset (e.g. after tdxw process truly vanished)."""
         with self._lock:

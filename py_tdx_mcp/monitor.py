@@ -55,6 +55,10 @@ class TdxMonitor:
         # 启动状态
         self._last_start_attempt = 0.0
 
+        # 进程检测结果缓存（_is_running 每次都会拉起一个 PowerShell 进程）
+        self._running_state = False
+        self._running_state_time = 0.0
+
     async def start(self):
         self._running = True
         self._task = asyncio.create_task(self._run())
@@ -96,6 +100,19 @@ class TdxMonitor:
         except Exception as e:
             self.logger.warning("tasklist 进程检测失败: %s", e)
             return True  # fail-safe: 不确定时不启动新实例
+
+    def is_running_cached(self, max_age: float = 10.0) -> bool:
+        """带缓存的进程检测。
+
+        _is_running() 每次都会拉起一个 PowerShell 进程（几百毫秒），
+        调用方（如启动建池流程）不应该高频重复调用。
+        """
+        now = time.time()
+        if self._running_state_time and now - self._running_state_time < max_age:
+            return self._running_state
+        self._running_state = self._is_running()
+        self._running_state_time = now
+        return self._running_state
 
     def kill_tdxw(self) -> bool:
         """强制结束 tdxw.exe 进程（进程还在但 TQ 已死时使用）。
@@ -236,6 +253,8 @@ class TdxMonitor:
             try:
                 running = self._is_running()
                 now = time.time()
+                self._running_state = running
+                self._running_state_time = now
                 self.logger.debug("TdxW.exe 检测结果: %s", "运行中" if running else "未运行")
 
                 if not running:
@@ -258,13 +277,15 @@ class TdxMonitor:
         self.pool._monitor_restart_pending = True
         self._login_attempts = 0
         try:
+            # 先标记"待登录"，再启动客户端：
+            # 否则启动完成到 mark_pending 之间存在窗口，调用方可能误判客户端已就绪
+            if self.login_helper:
+                self.login_helper.mark_pending()
             ok = await self._start_tdxw()
             if ok:
                 await asyncio.sleep(POST_START_WAIT)
                 if self.login_helper:
-                    # 有登录辅助 → 标记 pending，flag 保持 True
-                    # 由 _handle_process_up 在登录成功后清除
-                    self.login_helper.mark_pending()
+                    # 有登录辅助 → 保持 pending，由 _handle_process_up 完成登录
                     self.logger.info("TdxW.exe 已启动，等待 GUI 登录")
                     return
                 # 无登录辅助 → 立即 reinit
@@ -295,7 +316,7 @@ class TdxMonitor:
             if self._login_attempts >= MAX_LOGIN_RETRIES:
                 self.logger.error("GUI 登录已重试 %d 次，放弃自动登录", MAX_LOGIN_RETRIES)
                 self.pool._monitor_restart_pending = False
-                self.login_helper.mark_succeeded()
+                self.login_helper.mark_abandoned()
                 return
 
             if now - self._last_login_attempt < LOGIN_RETRY_COOLDOWN:

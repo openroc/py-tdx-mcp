@@ -80,6 +80,10 @@ class HealthCheckLoop:
                     logger.debug("Health check skipped: monitor restart in progress")
                     continue
 
+                if self.pool._reinitializing:
+                    logger.debug("Health check skipped: pool reinitializing")
+                    continue
+
                 if not self.pool._running:
                     # 工作池尚未建立（等待客户端就绪），跳过探针
                     logger.debug("Health check skipped: pool not ready")
@@ -99,6 +103,15 @@ class HealthCheckLoop:
                     continue
 
                 self._consecutive_failures += 1
+                # P1-6: 单次探针失败可能是瞬时抖动，而全池重建会打断所有在途请求，
+                # 因此要求连续失败 2 次才重建。
+                if self._consecutive_failures < 2:
+                    logger.warning(
+                        "Health check failed (ErrorId=%s, consecutive=%d), 等待下一次确认",
+                        result.get("ErrorId"), self._consecutive_failures,
+                    )
+                    continue
+
                 if now - self._last_reinit_time < self._reinit_cooldown:
                     logger.warning(
                         "Health check failed (consecutive=%d), reinit cooling down (%.0fs remaining), skipping",
@@ -639,9 +652,11 @@ async def route_tool_call(pool: PoolManager, name: str, args: dict) -> dict:
 
 async def handle_health(request):
     pool: PoolManager = request.app["pool"]
+    alive = sum(1 for info in pool.workers.values() if info.process.is_alive())
     return web.json_response({
         "status": "ok" if pool._running else "stopped",
         "workers": len(pool.workers),
+        "alive_workers": alive,
         "running": pool._running
     })
 
@@ -696,13 +711,17 @@ async def init_app(config: Config, pool: PoolManager, logger):
 
 
 async def _client_ready(monitor) -> bool:
-    """客户端是否已就绪：进程在运行，且（若启用 GUI 登录）已登录完成"""
+    """客户端是否已就绪：进程在运行，且没有待完成的 GUI 登录。
+
+    注意：判据是"没有待处理的登录"而不是"登录成功过"——客户端可能早就由用户
+    登录好了，此时本进程内从未执行过登录，用 succeeded 判断会永远等不到。
+    """
     if monitor is None:
         return True
-    if not monitor._is_running():
+    if not monitor.is_running_cached():
         return False
     helper = monitor.login_helper
-    if helper is not None and not helper.succeeded:
+    if helper is not None and helper.pending:
         return False
     return True
 
@@ -716,19 +735,25 @@ async def _bootstrap_pool(pool, monitor, wait_timeout: float = 300.0):
     """
     logger = logging.getLogger("tdx")
     deadline = time.time() + wait_timeout
-    while time.time() < deadline:
-        if await _client_ready(monitor):
-            break
-        await asyncio.sleep(3)
-    else:
-        logger.warning("等待 TdxW.exe 客户端就绪超时（%.0fs），仍尝试建立工作池", wait_timeout)
+    try:
+        while time.time() < deadline:
+            if await _client_ready(monitor):
+                break
+            await asyncio.sleep(3)
+        else:
+            logger.warning("等待 TdxW.exe 客户端就绪超时（%.0fs），仍尝试建立工作池", wait_timeout)
 
-    ok = await pool.reinitialize()
-    pool._bootstrap_done = True
-    if ok:
-        logger.info("TQ 工作池已就绪（探针通过）")
-    else:
-        logger.error("TQ 工作池建立失败，等待健康检查或监控流程重试")
+        ok = await pool.reinitialize()
+        pool._bootstrap_done = True
+        if ok:
+            logger.info("TQ 工作池已就绪（探针通过）")
+        else:
+            logger.error("TQ 工作池建立失败，等待健康检查或监控流程重试")
+    except asyncio.CancelledError:
+        raise
+    except Exception as e:
+        pool._bootstrap_done = True
+        logger.error("建立工作池时发生异常: %s", e)
 
 
 async def main():
@@ -788,7 +813,7 @@ async def main():
 
     # 后台初始化工作进程池，不阻塞服务器
     # E: 等客户端就绪后再建池，避免"池先起、客户端未登录"的启动竞态
-    asyncio.create_task(_bootstrap_pool(pool, monitor))
+    bootstrap_task = asyncio.create_task(_bootstrap_pool(pool, monitor))
 
     # Keep-alive 健康检查（每 30s 调用 get_trading_calendar 验证 TQ 连接）
     health_check = HealthCheckLoop(pool, app.get("_connected_peers", {}), interval=30.0)
@@ -799,6 +824,11 @@ async def main():
     try:
         await asyncio.Event().wait()
     finally:
+        bootstrap_task.cancel()
+        try:
+            await bootstrap_task
+        except (asyncio.CancelledError, Exception):
+            pass
         if monitor:
             await monitor.stop()
         await health_check.stop()
