@@ -1,0 +1,391 @@
+# py-tdx-mcp
+
+Python 实现的 **通达信（TDX）MCP Server**：把 TQ 客户端 DLL 的行情/财务/板块能力
+以 **MCP 工具**的形式暴露给 AI 客户端（Claude Code / Claude Desktop / 任何能对
+`POST /mcp` 发 JSON-RPC 的客户端）。
+
+> 传输形态说明：本服务在 `POST /mcp` 上直接讲 **JSON-RPC 2.0**
+> （`initialize` / `tools/list` / `tools/call`），**不是**完整的 Streamable-HTTP 传输
+> （没有 SSE 推送、没有 `Mcp-Session-Id` 会话协商），需要客户端按"裸 JSON-RPC over HTTP"
+> 对接。
+
+- **33 个 MCP 工具**：K 线、实时快照、交易日历、财务/经营/一致预期数据、板块成份股、
+  自选股与自建板块（会真的操作通达信客户端界面）。
+- **多进程工作池**：TQ DLL 不是线程安全的，因此每个请求跑在独立的 worker 进程里；
+  worker 池支持弹性伸缩（2→4→2）、死 worker 自愈、客户端崩溃后自动重建。
+- **以文档为基准**：`docs/mcp-api/` 收录了上游 tqcenter 的 47 篇原始文档，本项目
+  逐接口核对入参/出参并有回归用例锁定（见 [API_TEST_REPORT.md](docs/mcp-api/API_TEST_REPORT.md)）。
+
+> 参考实现：`H:\code\node-tdx-mcp`（Node 版）。本项目是它的 Python 对应实现，
+> 差异见 [COMPARISON.md](docs/mcp-api/COMPARISON.md)。
+
+---
+
+## 目录
+
+- [环境要求](#环境要求)
+- [快速开始](#快速开始)
+- [MCP 接口](#mcp-接口)
+- [工具清单](#工具清单)
+- [配置](#配置)
+- [架构](#架构)
+- [健壮性设计](#健壮性设计)
+- [测试](#测试)
+- [已知限制](#已知限制)
+- [排障](#排障)
+- [目录结构](#目录结构)
+
+---
+
+## 环境要求
+
+| 组件 | 要求 |
+|------|------|
+| 操作系统 | Windows（依赖通达信客户端的 DLL 与进程） |
+| 通达信客户端 | 已安装并**处于登录状态**，进程名 `TdxW.exe` |
+| TQ DLL | `<通达信目录>/PYPlugins/TPythClient.dll` |
+| Python | ≥ 3.10（开发环境 3.11） |
+| 依赖 | `cffi`、`aiohttp`（测试另需 `pytest` / `httpx` / `psutil`） |
+
+> 通达信客户端必须先启动并登录。DLL 与客户端之间的握手在客户端刚启动时约需 90s，
+> 服务会等待并退避重试，不会因为"客户端还没准备好"就报错。
+
+---
+
+## 快速开始
+
+### 1. 安装
+
+```bash
+pip install -e .          # 运行时
+pip install -e ".[dev]"   # 含测试依赖
+```
+
+### 2. 配置路径
+
+服务按 **config.ini → 环境变量 → 命令行** 的优先级解析路径（后者覆盖前者）。
+
+`config.ini` 放在 `%USERPROFILE%\.config\TdxMcpServer\config.ini`（推荐）
+或仓库根目录：
+
+```ini
+[tdx]
+; 通达信安装目录（内含 PYPlugins\TPythClient.dll 与 TdxW.exe）
+new_tdx_mock_folder = D:\new_tdx_mock
+; 可选：客户端 GUI 自动登录
+; tdxw_username = 你的通达信账号
+; tdxw_password = 你的通达信密码
+; tdxw_login_method = sendkeys
+```
+
+由 `new_tdx_mock_folder` 自动推导：
+- `dll_path` = `<folder>/PYPlugins/TPythClient.dll`
+- `tdxw_path` = `<folder>/TdxW.exe`
+
+### 3. 启动
+
+```bash
+# 方式一：命令行
+python -m py_tdx_mcp.main --port 3100 3101 3102
+
+# 方式二：仓库脚本（Windows，日志写 %TEMP%\tdx_mcp_startup.log）
+# 脚本默认用 S:\win-apps\Anaconda3\python.exe，可用环境变量 PYTHON 覆盖
+scripts\start_tdx_mcp.cmd
+```
+
+启动后：
+
+```bash
+curl http://localhost:3100/health
+# {"status":"ok","workers":2,"alive_workers":2,"running":true}
+```
+
+### 4. 接到 MCP 客户端
+
+MCP 客户端需要指向 `POST /mcp` 并发送 JSON-RPC 2.0。常见配置形如：
+
+```json
+{
+  "mcpServers": {
+    "tdx": {
+      "url": "http://127.0.0.1:3100/mcp",
+      "headers": { "Authorization": "Bearer <MCP_AUTH_TOKEN>" }
+    }
+  }
+}
+```
+
+`MCP_AUTH_TOKEN` 未设置时不需要 `Authorization` 头（此时服务不做鉴权，请勿暴露到公网）。
+
+---
+
+## MCP 接口
+
+| 方法 | 路径 | 说明 |
+|------|------|------|
+| `POST` | `/mcp` | JSON-RPC 2.0：`initialize` / `tools/list` / `tools/call` |
+| `GET` | `/health` | 健康检查（worker 数、存活数、池状态） |
+| `GET` | `/mcp` | SSE 未实现，返回 400（请用 POST） |
+
+调用示例：
+
+```bash
+curl -s -X POST http://localhost:3100/mcp \
+  -H "Content-Type: application/json" \
+  -d '{"jsonrpc":"2.0","id":1,"method":"tools/call",
+       "params":{"name":"get_stock_info","arguments":{"stockCode":"688318.SH"}}}'
+```
+
+`tools/call` 的结果在 `result.content[0].text` 里，是一段 **JSON 字符串**（需要再 parse 一次）：
+
+```json
+{
+  "jsonrpc": "2.0", "id": 1,
+  "result": {
+    "content": [{ "type": "text", "text": "{\"ErrorId\":\"0\",\"Data\":{...}}" }]
+  }
+}
+```
+
+出错时不会抛 JSON-RPC error，而是把 `{"ErrorId":"-1","Error":"..."}` 放进 `text` 里。
+
+---
+
+## 工具清单（33 个）
+
+### 行情 / K 线
+
+| 工具 | 说明 | 必填参数 |
+|------|------|----------|
+| `get_market_data` | K 线历史行情（支持日/周/月/年线、复权、字段筛选） | `stockList`, `period` |
+| `price_df` | K 线 DataFrame 形式（含日期索引） | `stockList`, `period` |
+| `get_market_snapshot` | 实时行情快照 | `stockCode` |
+| `get_market_updown_count` | 市场整体涨跌家数（沪/深/京） | — |
+| `get_trading_calendar` | 交易日历 | `market`, `startTime`, `endTime` |
+| `get_trading_dates` | 交易日列表（`count` 返回最近的 N 个） | `market` |
+| `get_divid_factors` | 分红配送（Bonus/AllotPrice/ShareBonus/Allotment） | `stockCode` |
+| `get_gb_info` | 股本数据 | `stockCode`, `dateList`, `count` |
+
+### 证券 / 板块列表
+
+| 工具 | 说明 | 必填参数 |
+|------|------|----------|
+| `get_stock_list` | 股票/板块/基金代码列表（`market` 如 `SH`/`SZ`/`10`） | `market` |
+| `get_stock_list_in_sector` | 指定板块的成份股 | `blockCode`, `listType` |
+| `get_sector_list` | A 股全部板块代码列表 | — |
+| `get_stock_info` | 证券基本信息 | `stockCode` |
+| `get_more_info` | 股票扩展信息（82 个字段，可按 `fieldList` 筛选） | `stockCode` |
+| `get_relation` | 股票所属板块 | `stockCode` |
+| `get_cb_info` | 可转债基础信息 | `stockCode` |
+| `get_ipo_info` | 新股/新债申购 | `ipoType`, `ipoDate` |
+
+### 财务 / 经营 / 一致预期
+
+| 工具 | 说明 | 必填参数 |
+|------|------|----------|
+| `get_financial_data` | 专业财务数据（按时间段） | `stockList`, `fieldList`, `startTime` |
+| `get_financial_data_by_date` | 专业财务数据（按日期） | `stockList`, `fieldList`, `year`, `mmdd` |
+| `get_gpjy_value` | 股票经营数据（按时间段） | `stockList`, `fieldList` |
+| `get_gpjy_value_by_date` | 股票经营数据（按日期） | `stockList`, `fieldList`, `year`, `mmdd` |
+| `get_bkjy_value` | 板块经营数据（按时间段） | `stockList`, `fieldList` |
+| `get_bkjy_value_by_date` | 板块经营数据（按日期） | `stockList`, `fieldList`, `year`, `mmdd` |
+| `get_scjy_value` | 市场经营数据（按时间段） | `fieldList` |
+| `get_scjy_value_by_date` | 市场经营数据（按日期） | `fieldList`, `year`, `mmdd` |
+| `get_gp_one_data` | 一致预期数据 | `stockList`, `fieldList` |
+
+### 客户端交互（会真的操作通达信界面）
+
+| 工具 | 说明 | 必填参数 |
+|------|------|----------|
+| `send_user_block` | 写入自选股到指定板块 | `stocks`, `blockCode` |
+| `create_sector` | 创建自定义板块 | `blockCode`, `blockName` |
+| `rename_sector` | 重命名自定义板块 | `blockCode`, `blockName` |
+| `clear_sector` | 清空自定义板块成份股 | `blockCode` |
+| `delete_sector` | 删除自定义板块 | `blockCode` |
+| `send_message` | 在客户端弹出一条消息 | `message` |
+| `refresh_cache` | 刷新行情缓存（当前仅全量） | `market`, `force` |
+| `refresh_kline` | 刷新 K 线缓存 | `stockList`, `period` |
+
+> 板块族与刷新族统一返回 `{ErrorId, Error, run_id}`（与上游文档一致）。
+
+---
+
+## 配置
+
+### 环境变量
+
+| 变量 | 默认值 | 说明 |
+|------|--------|------|
+| `TDX_DLL_PATH` | — | TQ DLL 路径（`TPythClient.dll`） |
+| `TDX_TDXW_PATH` | — | 通达信客户端路径（`TdxW.exe`），优先级高于 `TDX_DLL_PATH` 推导值 |
+| `TDX_HOST` | `0.0.0.0` | 监听地址 |
+| `TDX_PORT` | `3100` | 监听端口（逗号分隔可多个） |
+| `TDX_MIN_WORKERS` | `2` | 工作池最小 worker 数 |
+| `TDX_MAX_WORKERS` | `4` | 工作池最大 worker 数（实测 4 个即见顶） |
+| `MCP_AUTH_TOKEN` | — | 开启后要求 `Authorization: Bearer <token>` |
+| `TDX_TDXW_USERNAME` / `TDX_TDXW_PASSWORD` | — | 客户端 GUI 自动登录凭据 |
+| `TDX_LOGIN_METHOD` | `sendkeys` | 登录方式 |
+
+### 命令行参数
+
+```
+--port 3100 3101 3102   监听端口（可多个）
+--dll-path <path>       TQ DLL 路径（覆盖环境变量与 config.ini）
+--log-level DEBUG|INFO|WARN|ERROR
+```
+
+### 日志
+
+- 文件：`<cwd>/logs/tdx-<date>.log`（多进程统一由主进程写入，worker 记录带 `[W-<pid>]` 前缀）
+- stderr 同时输出；`scripts\start_tdx_mcp.cmd` 会把 stdout/stderr 重定向到 `%TEMP%\tdx_mcp_startup.log`
+
+---
+
+## 架构
+
+```
+HTTP POST /mcp
+      │
+      ▼
+  main.py  route_tool_call()        # 参数校验 / 返回整形（Msg→Error、字段拆分…）
+      │  pool.submit(method, args)
+      ▼
+  pool.py  PoolManager               # 每 worker 私有队列；选最闲的存活 worker
+      │  put Task
+      ▼
+  worker.py (子进程 × N)             # TQ DLL 非线程安全 → 进程隔离
+      │
+      ▼
+  tq/wrapper.py  TqWrapper           # cffi 绑定 TPythClient.dll
+      │
+      ▼
+  通达信客户端 TdxW.exe
+```
+
+| 模块 | 职责 |
+|------|------|
+| `main.py` | aiohttp 服务、MCP 路由、返回归一化、健康检查循环、客户端重启升级 |
+| `pool.py` | worker 池：任务分发、结果回收、探针、自愈、弹性伸缩 |
+| `worker.py` | worker 子进程：初始化 + 预热 + 任务执行 + 日志转发 |
+| `tq/wrapper.py` | DLL 封装（cffi 声明、连接文件、返回值整理） |
+| `refresh.py` | `refresh_cache` 的隔离执行（一次性子进程） |
+| `monitor.py` | 监控 `TdxW.exe`，必要时重启客户端 |
+| `login_helper.py` | 客户端 GUI 自动登录 |
+| `config.py` | config.ini / 环境变量 / 命令行三级配置 |
+| `tools.py` | 33 个 MCP 工具的 `inputSchema` |
+| `log.py` | 日志初始化 |
+
+---
+
+## 健壮性设计
+
+| 场景 | 行为 |
+|------|------|
+| worker 初始化失败 | worker 退出，池自动补充；连续 3 次失败后停止自愈，转交健康检查重建池 |
+| worker 运行中崩溃 | 池立刻补位；在途任务返回"Worker-N 已退出，任务中断"，不挂死 |
+| TQ 连接失效 | 健康检查每 30s 探针，**连续 2 次**失败才重建池（单次抖动不打断业务） |
+| 重建池后 TQ 仍不可用 | 升级为**重启通达信客户端**，节流：≥10 分钟一次、≤3 次/小时 |
+| 客户端进程存活但服务已死 | 健康检查在池停摆时仍会重建池（不跳过） |
+| 通达信客户端刚启动 | 等待就绪 + 5s→20s 退避重试建池；建池完成前外部请求等待而非快速失败 |
+| 扩容 | 只看**持续积压**（连续 2 次满负荷 10s），积压达 worker 数 2 倍立即扩容；初始化失败后 60s 内不扩容 |
+| 缩容 | 空闲 30s 自动缩回最小 worker 数 |
+| `refresh_cache` 弄崩 DLL | 隔离到一次性子进程执行：DLL 崩了只崩子进程，worker 存活 |
+| Windows 证书库损坏 | 包内 `py_tdx_mcp/__init__.py` 打补丁，避免 `import aiohttp` 直接失败 |
+
+**压测实测**（2026-12-06，阶梯并发 1/4/8/16/32/64 每级 200 请求 + 32 并发持续 90s）：
+5304 次请求 **0 失败**，55.7 rps，p50 536ms / p99 709ms / max 1.03s，无崩溃、日志零 ERROR/WARNING。
+
+---
+
+## 测试
+
+```bash
+# 全量单元 + 一致性用例
+python -m pytest tests -q
+# 114 passed, 6 skipped
+
+# 只看逐接口一致性汇总表（需要服务在 3100 端口可用）
+python -m pytest tests/test_mcp_api_docs.py -q -s
+
+# 压测（手动脚本，不参与 pytest 收集）
+python tests/stress_mcp.py --port 3100 --requests 200 --phases 1,4,8,16,32,64
+python tests/stress_mcp.py --port 3100 --phases 0 --sustain 90 --sustain-conc 32
+
+# Node 版验收套件（跑在本服务上，32 项）
+python H:\code\node-tdx-mcp\src\bin\mcp-test-all.py --host localhost --port 3100
+```
+
+`tests/test_mcp_api_docs.py` 是**文档一致性回归锁**：以 `docs/mcp-api/*.md` 为事实基准，
+逐接口核对入参（参数名 + 必填性）与出参（返回值字段），出现偏差即失败。
+
+> 压测/测试请用 `httpx` 而不是 `aiohttp`（本机系统证书库损坏会让 `import aiohttp` 失败；
+> 服务端已由包内补丁兜住）。
+
+---
+
+## 已知限制
+
+- **上游 18 个交易/委托类接口未实现**（`order_stock`、`query_stock_positions`、
+  `stock_account`、`subscribe_hq` 等）——本项目定位为只读行情服务，且**刻意不暴露**
+  这些工具（有用例断言它们不出现在 `tools/list` 里）。
+- **`refresh_cache` 的刷新动作无法成功**：当前 TQ DLL 的 `ReFreshCacheAll` 会让调用进程
+  访问违例退出（`exitcode=3221225477`，Node 版同样如此）。已隔离到一次性子进程，
+  worker 不再被打死，调用方拿到文档形状的 `{ErrorId, Error, run_id}`，但刷新本身仍失败。
+- **`get_gpjy_value_by_date` / `get_bkjy_value_by_date` 的按期筛选在底层无效**：
+  实测该 DLL 的 prodata `type=3/5` 忽略 `year`/`mmdd`，恒返回全量历史。
+- **与上游文档的少量结构差异**：`get_market_data` 的字段方向相反；
+  `get_more_info` / `get_relation` / `get_scjy_value(_by_date)` 比文档多一层 `Value`。
+  详见 [COMPARISON.md](docs/mcp-api/COMPARISON.md) §3.5 / §3.6 / §4.1。
+- **与 Node 版（node-tdx-mcp）的返回形状分歧**：本项目以 `docs/mcp-api/` 文档为基准，
+  Node 版以实现为基准（`Msg` vs `Error`、`Code` vs `code` 等），差异见
+  [COMPARISON.md](docs/mcp-api/COMPARISON.md) §7。
+
+---
+
+## 排障
+
+| 现象 | 原因 / 处理 |
+|------|------------|
+| `Worker DLL load failed: [WinError 87]` | `dll_path` 为空或不是 `.exe` 文件；必须指向 `TPythClient.dll` |
+| `Worker warmup failed after 5 attempts` | TQ 没连上：确认客户端已启动并登录、`TDX_DLL_PATH` 正确 |
+| 工具调用全部超时 | worker 初始化失败；看 `logs/tdx-<date>.log` 里 `[W-<pid>]` 的记录 |
+| `import aiohttp` 报 `[ASN1: NOT_ENOUGH_DATA]` | 系统证书库损坏；服务端已由 `py_tdx_mcp/__init__.py` 兜底，**测试脚本请改用 httpx** |
+| `get_market_updown_count` 全是 0 | TQ 的 `GetREPORTInStr` 直接返回快照 dict，不要从 `Value`/`Data` 里取 |
+| TdxW 目录堆积 `tms_remote_*.py` | 连接文件；worker 正常退出会清理，崩溃残留由池/刷新隔离逻辑兜底 |
+| 客户端重启太频繁 | 客户端登录失败或 DLL 不兼容；看日志里的 `重启 TdxW.exe 客户端` 与节流提示 |
+
+---
+
+## 目录结构
+
+```
+py-tdx-mcp/
+├── py_tdx_mcp/
+│   ├── main.py          # aiohttp 服务 + MCP 路由 + 健康检查
+│   ├── pool.py          # worker 池（分发/回收/伸缩/自愈）
+│   ├── worker.py        # worker 子进程
+│   ├── refresh.py       # refresh_cache 隔离执行
+│   ├── tq/wrapper.py    # TQ DLL 封装
+│   ├── monitor.py       # TdxW.exe 监控与重启
+│   ├── login_helper.py  # 客户端 GUI 登录
+│   ├── config.py        # 配置解析
+│   ├── tools.py         # 33 个 MCP 工具 schema
+│   └── log.py           # 日志
+├── docs/mcp-api/        # 上游 47 篇文档 + 一致性核对报告
+│   ├── README.md        # 文档索引与实现状态
+│   ├── COMPARISON.md    # 与上游文档 / Node 版的差异
+│   └── API_TEST_REPORT.md
+├── scripts/start_tdx_mcp.cmd
+├── tests/
+│   ├── mcp_api_specs.py     # 逐接口规格 + 已知偏差表
+│   ├── test_mcp_api_docs.py # 文档一致性用例
+│   ├── test_pool_scaling.py
+│   └── stress_mcp.py        # 压测脚本
+└── pyproject.toml
+```
+
+---
+
+## 许可
+
+内部项目，未附带开源许可。
