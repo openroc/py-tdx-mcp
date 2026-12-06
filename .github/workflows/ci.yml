@@ -1,0 +1,110 @@
+name: CI
+
+# 触发条件：
+#   - 推送到 master / main：跑测试 + 打包（产物作为 workflow artifact 上传）
+#   - 推送 v* tag：额外发布到 PyPI（需先在 PyPI 配置 Trusted Publishing）
+#   - PR：只跑测试 + 打包校验
+on:
+  push:
+    branches: [master, main]
+    tags: ["v*"]
+  pull_request:
+    branches: [master, main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: 测试 (Windows / Python ${{ matrix.python-version }})
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.10", "3.11", "3.12"]
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+          cache: pip
+          cache-dependency-path: pyproject.toml
+
+      - name: 安装依赖
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -e ".[dev]"
+
+      # CI 上没有通达信客户端（TdxW.exe + TQ DLL），需要实调服务的一致性用例会自行跳过；
+      # 只依赖 schema/文档的部分（入参一致性、文档覆盖、工具清单）照常运行。
+      - name: 单元测试
+        run: python -m pytest tests -q
+
+      - name: 冒烟：导入包 + 取工具清单
+        run: python -c "from py_tdx_mcp.tools import get_tools; print('tools:', len(get_tools()))"
+
+  build:
+    name: 打包 (sdist + wheel)
+    runs-on: windows-latest
+    needs: test
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+          cache-dependency-path: pyproject.toml
+
+      - name: 构建并检查
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -m pip install --upgrade pip build twine
+          python -m build
+          twine check dist/*
+          ls -l dist
+
+      # 装一遍产出的 wheel，确认入口脚本 tdx-mcp 可用（entry point 曾经指向 async 函数，
+      # 装上后什么都不干）
+      - name: 校验 wheel：安装 + 入口自检
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -m venv .venv-wheel
+          ./.venv-wheel/Scripts/python.exe -m pip install --upgrade pip
+          ./.venv-wheel/Scripts/python.exe -m pip install dist/*.whl
+          ./.venv-wheel/Scripts/tdx-mcp.exe --help
+
+      - name: 上传构建产物
+        uses: actions/upload-artifact@v4
+        with:
+          name: dist
+          path: dist/
+          if-no-files-found: error
+
+  publish:
+    name: 发布到 PyPI
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    environment:
+      name: pypi
+      url: https://pypi.org/p/py-tdx-mcp
+    permissions:
+      # PyPI Trusted Publishing（OIDC）：不需要存 API token，
+      # 需要在 PyPI 项目页把本仓库的该 workflow 配成 trusted publisher。
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: dist
+          path: dist/
+
+      - uses: pypa/gh-action-pypi-publish@release/v1

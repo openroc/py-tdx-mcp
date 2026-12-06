@@ -64,14 +64,28 @@ def client():
 
 
 @pytest.fixture(scope="session")
-def tools(client):
-    r = client.post(
-        BASE_URL + "/mcp",
-        json={"jsonrpc": "2.0", "id": 1, "method": "tools/list"},
-        timeout=30,
-    )
-    r.raise_for_status()
-    return {t["name"]: t for t in r.json()["result"]["tools"]}
+def tools():
+    """工具清单。
+
+    优先问服务；服务不可达（例如 CI 上没有通达信客户端）时退回本地包的
+    `get_tools()`——服务端的 ``tools/list`` 就是原样返回它，两者等价。
+    这样"入参一致性"这类只看 schema 的用例在没有客户端时也能跑。
+    """
+    try:
+        with httpx.Client(timeout=30) as c:
+            c.get(BASE_URL + "/health", timeout=5)
+            r = c.post(
+                BASE_URL + "/mcp",
+                json={"jsonrpc": "2.0", "id": 1, "method": "tools/list"},
+                timeout=30,
+            )
+            r.raise_for_status()
+            return {t["name"]: t for t in r.json()["result"]["tools"]}
+    except Exception:
+        sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
+        from py_tdx_mcp.tools import get_tools
+
+        return {t["name"]: t for t in get_tools()}
 
 
 @pytest.fixture(scope="session", autouse=True)
