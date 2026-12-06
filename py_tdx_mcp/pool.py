@@ -532,13 +532,10 @@ class PoolManager:
             return {"ErrorId": "-2", "Error": f"Task {method} timeout"}
         finally:
             self._pending.pop(task_id, None)
-            # 结果回路已经处理过的任务（映射已被它取走）不再重复扣减，
-            # 否则同一个任务会被扣两次，计数提前归零 → 误判 worker 空闲
-            owner = self._pending_task_workers.pop(task_id, None)
-            if owner is not None and owner >= 0:
-                self._worker_task_counts[owner] = max(
-                    0, self._worker_task_counts.get(owner, 1) - 1
-                )
+            # 任务计数由结果回路统一扣减（_result_loop）：超时的任务其实还在
+            # worker 上跑，提前扣减会让仍在忙碌的 worker 被误判为空闲 →
+            # 缩容时把它杀掉。因此这里只清 future，映射留给结果回路（或
+            # worker 死亡时的 _fail_tasks_of_worker）收尾。
 
     async def _result_loop(self):
         """在 asyncio 事件循环中处理 result_queue"""
