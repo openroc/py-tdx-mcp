@@ -154,8 +154,14 @@ HTTP POST /mcp → handle_mcp() → route_tool_call()
 
 ## 并发能力（2026-12-06 压测实测）
 
-压测脚本：`%TEMP%\opencode\stress_mcp.py`（httpx 版；`import aiohttp` 在本机会被坏证书库打断），
+压测脚本：仓库内 `tests/stress_mcp.py`（手动脚本，不参与 pytest 收集；用 httpx，
+因为 `import aiohttp` 在本机会被坏证书库打断），
 阶梯并发 1/4/8/16/32/64（每阶段 200 请求）+ 持续压测（并发 32、90s）。
+
+```bash
+python tests/stress_mcp.py --port 3100 --requests 200 --phases 1,4,8,16,32,64
+python tests/stress_mcp.py --port 3100 --phases 0 --sustain 90 --sustain-conc 32 --server-pid <pid>
+```
 
 | 指标 | 结果 |
 |---|---|

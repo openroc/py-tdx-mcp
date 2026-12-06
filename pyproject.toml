@@ -12,7 +12,7 @@ dependencies = [
 tdx-mcp = "py_tdx_mcp.main:main"
 
 [project.optional-dependencies]
-dev = ["pytest>=8.0", "pytest-asyncio>=0.23"]
+dev = ["pytest>=8.0", "pytest-asyncio>=0.23", "httpx>=0.27", "psutil>=5.9"]
 
 [build-system]
 requires = ["setuptools>=61.0"]
