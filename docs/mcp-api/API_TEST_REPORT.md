@@ -4,7 +4,7 @@
 > 运行：`python -m pytest tests/test_mcp_api_docs.py -v -s`
 > 服务地址：环境变量 `TDX_MCP_URL`（默认 `http://localhost:3100`），服务不可达时整组跳过。
 >
-> 本轮实测环境：Python 3.11 / py-tdx-mcp（生产实例 pid 11544，端口 3100）/ TdxW 客户端未重启。
+> 本轮实测环境：Python 3.11 / py-tdx-mcp（生产实例，端口 3100）/ TdxW 客户端未重启。
 
 ## 核对什么
 
@@ -23,8 +23,11 @@
 ## 总览
 
 ```
-114 passed, 6 skipped
+128 passed, 6 skipped        # 全量 pytest tests
 ```
+
+其中文档一致性用例 `109 passed, 6 skipped`（`tests/test_mcp_api_docs.py`），
+入参校验/参数别名行为用例 `14 passed`（`tests/test_param_validation.py`）。
 
 | 分类 | 数量 | 说明 |
 |------|------|------|

@@ -207,6 +207,9 @@ curl -s -X POST http://localhost:3100/mcp \
 | `refresh_kline` | 刷新 K 线缓存 | `stockList`, `period` |
 
 > 板块族与刷新族统一返回 `{ErrorId, Error, run_id}`（与上游文档一致）。
+>
+> `list_type` / `listType` 两种写法都接受（`get_stock_list`、`get_sector_list`、
+> `get_stock_list_in_sector`），按上游文档传参不会被静默忽略。
 
 ---
 
@@ -281,6 +284,7 @@ HTTP POST /mcp
 
 | 场景 | 行为 |
 |------|------|
+| 入参不合法 | 按上游文档校验（`market`/`dividendType`/股票代码格式/`count`/`dateList`），返回 `ErrorId:"-5"` + 可读的说明，不静默取默认值 |
 | worker 初始化失败 | worker 退出，池自动补充；连续 3 次失败后停止自愈，转交健康检查重建池 |
 | worker 运行中崩溃 | 池立刻补位；在途任务返回"Worker-N 已退出，任务中断"，不挂死 |
 | TQ 连接失效 | 健康检查每 30s 探针，**连续 2 次**失败才重建池（单次抖动不打断业务） |
@@ -302,7 +306,7 @@ HTTP POST /mcp
 ```bash
 # 全量单元 + 一致性用例
 python -m pytest tests -q
-# 114 passed, 6 skipped
+# 128 passed, 6 skipped
 
 # 只看逐接口一致性汇总表（需要服务在 3100 端口可用）
 python -m pytest tests/test_mcp_api_docs.py -q -s

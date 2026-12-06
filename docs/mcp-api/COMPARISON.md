@@ -92,9 +92,9 @@ B（Node）同样未实现这些为 MCP 工具。
 
 | 工具 | A 文档入参 | C 本地入参 | 差异说明 |
 |------|-------------|-------------|----------|
-| `get_market_data` | `stock_list`*, `period`*, `start_time`, `end_time`, `count`, `field_list`, `dividend_type`, `fill_data` | `stockList`*, `period`*, `startTime`, `endTime`, `count`, `dividendType`, `fieldList`, `fillData` | ① 命名风格差异（见 §1.1）；② `fieldList` **已实现**（大小写不敏感，`date` 索引字段始终保留；请求字段全部匹配不上时原样返回）；③ `period` schema 已扩展为文档的 12 种周期并**在路由层校验**（非法值返回 `ErrorId:"-5"`）；④ `fillData` 仍无底层能力（TQ DLL 的 `GetHISDATsInStr` 无填充参数），schema 已注明"传入将被忽略"；⑤ `count` 会转成整数后透传 |
+| `get_market_data` | `stock_list`*, `period`*, `start_time`, `end_time`, `count`, `field_list`, `dividend_type`, `fill_data` | `stockList`*, `period`*, `startTime`, `endTime`, `count`, `dividendType`, `fieldList`, `fillData` | ① 命名风格差异（见 §1.1）；② `fieldList` **已实现**（大小写不敏感，`date` 索引字段始终保留；请求字段全部匹配不上时原样返回）；③ `period` schema 已扩展为文档的 12 种周期并**在路由层校验**（非法值返回 `ErrorId:"-5"`）；④ `fillData` 仍无底层能力（TQ DLL 的 `GetHISDATsInStr` 无填充参数），schema 已注明"传入将被忽略"；⑤ `count` 会转成整数后透传；⑥ `dividendType` **已校验**（只允许 `none/front/back`，非法值返回 `ErrorId:"-5"`，不再静默回落成 `0`）；⑦ 股票代码**已做本地格式校验**（`^\d{6}\.(SH|SZ|BJ)$`）：非法代码不进 DLL、错误写进 `Errors`（部分合法时仍返回合法那部分的数据） |
 | `get_market_snapshot` | `stock_code`*, `field_list` | `stockCode`*, `fieldList` | `fieldList` 传入但 `wrapper.get_market_snapshot` 丢弃 → 字段筛选无效（B 同样丢弃） |
-| `get_stock_list` | `market`*（`'5'`/`'10'` 等数字串）, `list_type` | `market`*, `list_type` | 命名一致；本地**未做 market 白名单校验**（B 会把 `SZ/SH/BJ` 与数字串统一映射后校验，非法值抛错）；本地直接把字符串透传给 `GetStockListInStr` |
+| `get_stock_list` | `market`*（`'5'`/`'10'` 等数字串）, `list_type` | `market`*, `list_type` | 命名一致；本地**已做 market 校验**（必须是数字市场代码，非数字返回 `ErrorId:"-5"`——实测 DLL 对非数字不报错，只会静默返回固定 9 条列表）；`list_type` 两种写法都接受（见 §3.2） |
 | `get_trading_dates` | `market`*, `start_time`, `end_time`, `count` | `market`*, `startTime`*, `endTime`* | ① **本地缺 `count`** → 无法限制"最近 N 个交易日"（B 也缺）；② 本地 `startTime`/`endTime` 标为必填，A 文档为可选（实际传空串即可）；③ 本地 `get_trading_dates` 与 `get_trading_calendar` 落到**完全相同的底层调用**，`count` 一律为默认值 `-1` |
 | `get_divid_factors` | `stock_code`*, `start_time`, `end_time` | `stockCode`*, `startTime`*, `endTime`* | 本地把 `startTime`/`endTime` 标为必填（A 为可选）；功能一致 |
 | `price_df` | （文档无） | `stockList`*, `period`*, `startTime`, `endTime` | 见 §4 输出差异 |
@@ -103,8 +103,8 @@ B（Node）同样未实现这些为 MCP 工具。
 
 | 工具 | A 文档入参 | C 本地入参 | 差异说明 |
 |------|-------------|-------------|----------|
-| `get_sector_list` | `list_type` | `listType` | **命名不一致**：A 用蛇形，B/C 用驼峰。本地 schema 与路由都用 `listType`，按 A 文档传 `list_type` 会静默取默认 `0` |
-| `get_stock_list_in_sector` | `block_code`*, `block_type`, `list_type` | `blockCode`*, `blockType`, `listType` | 同上，`list_type` → `listType`。`blockType` 的 0/1/2 前缀规则（`BKCODE.` / `QH.`）本地与 B 一致 |
+| `get_sector_list` | `list_type` | `listType` | **命名不一致**：A 用蛇形，B/C 用驼峰。本地 schema 用 `listType`，但**路由两种写法都接受**（`listType` 优先），按 A 文档传 `list_type` 不再被静默忽略 |
+| `get_stock_list_in_sector` | `block_code`*, `block_type`, `list_type` | `blockCode`*, `blockType`, `listType` | 同上，`list_type` → `listType`（两种写法都接受）。`blockType` 的 0/1/2 前缀规则（`BKCODE.` / `QH.`）本地与 B 一致 |
 
 ### 3.3 财务 / 经营数据类
 
@@ -129,8 +129,8 @@ B（Node）同样未实现这些为 MCP 工具。
 | `get_ipo_info` | `ipo_type`*, `ipo_date`* | `ipoType`*, `ipoDate`* | 命名风格差异；`ipo_type` 0/1/2、`ipo_date` 0/1 语义一致 |
 | `get_cb_info` | （文档无） | `stockCode`* | 以 B 为准 |
 | `get_relation` | `stock_code`* | `stockCode`* | 一致 |
-| `get_gb_info` | `stock_code`*, `date_list`*, `count`* | `stockCode`*, `dateList`*, `count`* | 一致；但**本地缺校验**：B 校验 `count >= 1` 且 `len(dateList) >= count` 否则抛错，本地直接把 JSON 交给 DLL |
-| `send_user_block` | `block_code`*, `stocks`*, `show` | `stocks`*, `blockCode`, `show` | 命名 + **参数顺序不同**（A 是 `block_code, stocks`，本地是 `stocks, blockCode`，与 B 一致）；A 文档"传空列表清空板块"的行为本地保持一致；B 有 `\|\|` 分隔符校验，本地无 |
+| `get_gb_info` | `stock_code`*, `date_list`*, `count`* | `stockCode`*, `dateList`*, `count`* | ✅ **本地已按文档校验**：`count >= 1`、`dateList` 非空且 `len(dateList) >= count`，否则返回 `ErrorId:"-5"`（不校验时 DLL 会自行补数据，与文档语义不符） |
+| `send_user_block` | `block_code`*, `stocks`*, `show` | `stocks`*, `blockCode`, `show` | 参数名顺序与 A 文档的函数签名书写顺序不同（A 是 `block_code, stocks`），但 **MCP 是命名参数，与顺序无关**，对调用方无影响；A 文档"传空列表清空板块"的行为本地保持一致；B 有 `\|\|` 分隔符校验，本地无 |
 | `send_message` | `msg_str`* | `message`* | 参数名不同（本地/B 用 `message`）；底层都拼 `"MSG\|\|"` 前缀 |
 | `create_sector` | `block_code`*, `block_name`* | `blockCode`*, `blockName`* | 命名风格差异 |
 | `delete_sector` | `block_code`* | `blockCode`* | 同上 |
@@ -273,12 +273,22 @@ C 的 `main.py` 里只有 4 个工具走了 `_normalize_response`（`get_stock_l
 | `get_market_data` + `fieldList` | 字段按请求过滤生效 |
 | `refresh_kline`（`period=1w`） | `ErrorId:"-5"` + 说明（仅支持 `1d/1m/5m`） |
 
+### 本轮已修复（P2，入参校验与参数别名）
+
+- **入参校验补齐**（统一用 `ErrorId:"-5"`，与周期校验一致）：
+  - `get_stock_list`：`market` 必须是数字市场代码（实测非数字时 DLL 不报错，只会静默返回固定 9 条）
+  - `get_market_data`：`dividendType` 只允许 `none/front/back`（非法值不再静默回落成 `0`）；
+    股票代码本地校验 `^\d{6}\.(SH|SZ|BJ)$`，非法代码不进 DLL，错误写进 `Errors`
+  - `get_gb_info`：`count >= 1`、`dateList` 非空且 `len(dateList) >= count`（不校验时 DLL 会自行补数据）
+- **`list_type` / `listType` 双写法兼容**：`get_stock_list` / `get_sector_list` /
+  `get_stock_list_in_sector` 的路由两种写法都接受（schema 里的那个优先），按文档传参不再被忽略。
+- 回归用例：`tests/test_param_validation.py`（14 条）。
+
 ### 仍未修复（P2，健壮性与命名一致性）
 
-- **`list_type` / `listType` 命名不一致**：文档用蛇形，本地与 B 用驼峰（按文档传参会静默取默认值）。
-- **`send_user_block` 参数顺序**与文档相反（`stocks` 在前，与 B 一致）。
-- **缺少入参校验**：`get_gb_info`（`count>=1`、`len(dateList)>=count`）、`get_stock_list`（market 白名单）、
-  `get_market_data`（股票代码格式）、`dividendType` 非法值回落 `0`。
+- **`list_type` / `listType` 命名不一致**：schema 层仍按本地惯例用驼峰（`get_sector_list` /
+  `get_stock_list_in_sector`）与蛇形（`get_stock_list`）各一半；但**路由两种写法都接受**，
+  按文档传参不会再被静默忽略。schema 未统一是为了不破坏既有调用方。
 - **`get_stock_info` 的 `fieldList`**：仍未透传给 DLL（B 同样未实现）。
 - **上游 18 个交易/委托类接口**未实现（本项目定位为只读行情服务）。
 - **`download_financial_data`**（B 有）未实现 → 财务/经营数据包无法由 MCP 侧触发下载。
@@ -287,7 +297,7 @@ C 的 `main.py` 里只有 4 个工具走了 `_normalize_response`（`get_stock_l
 
 ### 附：当前"本地 ≠ B"剩余清单
 
-仅剩命名与校验层面的差异（见上"仍未修复"），**返回结构层面已全部与 B 对齐**。
+仅剩命名与个别底层能力差异（见上"仍未修复"），**返回结构层面已全部与 B 对齐**。
 
 ## 6. 文档一致性核对（2026-12-06）
 
