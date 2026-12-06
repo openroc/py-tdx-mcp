@@ -11,6 +11,7 @@ from aiohttp import web
 
 from pathlib import Path
 
+from . import __version__
 from .config import Config
 from .log import setup_logging
 from .login_helper import TdxLoginHelper
@@ -467,7 +468,7 @@ async def handle_mcp(request):
             "result": {
                 "protocolVersion": "2024-11-05",
                 "capabilities": {"tools": {}},
-                "serverInfo": {"name": "tdx-mcp", "version": "0.1.0"}
+                "serverInfo": {"name": "tdx-mcp", "version": __version__}
             }
         })
 
