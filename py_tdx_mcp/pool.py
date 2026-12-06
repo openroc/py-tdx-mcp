@@ -18,6 +18,7 @@ from .worker import TqWorker, Task, Result
 WATCHDOG_INTERVAL = 5          # 存活巡检间隔（秒）
 SPAWN_GRACE = 30               # 新建 worker 的宽限期（秒），期内退出视为初始化失败
 MAX_CONSECUTIVE_INIT_FAILURES = 3   # 连续初始化失败达到该次数后停止自动补充
+SCALE_UP_BACKOFF = 60.0             # 初始化失败后多久不再扩容（客户端可能已拒绝新连接）
 
 
 def _parse_conn_file_pid(filename: str) -> int | None:
@@ -93,6 +94,7 @@ class PoolManager:
         self._result_loop_task: asyncio.Task | None = None
         self._scaling_task: asyncio.Task | None = None
         self._watchdog_task: asyncio.Task | None = None
+        self._init_watch_task: asyncio.Task | None = None
         self._log_loop_task: asyncio.Task | None = None
         self._log_running = False
         self._spawned_at: dict[int, float] = {}      # worker_id -> 启动时间
@@ -100,6 +102,9 @@ class PoolManager:
         self._bootstrap_done = False   # 首次建池是否已由启动流程尝试过
         self._last_activity_time = 0.0  # time.time() of last _pending change
         self._scale_up_streak = 0       # 连续"满负荷"采样次数（扩容需持续压力）
+        self._worker_ready: set[int] = set()      # 初始化成功的 worker（可接单）
+        self._init_status: dict[int, tuple[bool, str]] = {}   # worker -> 最近一次初始化上报
+        self._last_init_failure_time = 0.0         # 最近一次 worker 初始化失败的时间
         self._monitor_restart_pending = False
         # P0-1: track which worker is assigned which task so scale_down can skip busy workers
         self._pending_task_workers: dict[int, int] = {}  # task_id -> worker_id
@@ -118,6 +123,8 @@ class PoolManager:
             self._scaling_task = asyncio.create_task(self._scaling_loop())
         if self._watchdog_task is None or self._watchdog_task.done():
             self._watchdog_task = asyncio.create_task(self._watchdog_loop())
+        if self._init_watch_task is None or self._init_watch_task.done():
+            self._init_watch_task = asyncio.create_task(self._init_watch_loop())
         self._log_running = True
         if self._log_loop_task is None or self._log_loop_task.done():
             self._log_loop_task = asyncio.create_task(self._log_loop())
@@ -126,7 +133,7 @@ class PoolManager:
 
     async def stop(self):
         self._running = False
-        for task_name in ("_result_loop_task", "_scaling_task", "_watchdog_task"):
+        for task_name in ("_result_loop_task", "_scaling_task", "_watchdog_task", "_init_watch_task"):
             t = getattr(self, task_name, None)
             if t and not t.done():
                 t.cancel()
@@ -184,6 +191,8 @@ class PoolManager:
             if not f.done():
                 f.set_exception(Exception("Pool stopped"))
         self._pending.clear()
+        self._worker_ready.clear()
+        self._init_status.clear()
 
     @staticmethod
     def _close_queue(q):
@@ -242,31 +251,78 @@ class PoolManager:
         """等待本轮 worker 上报 TQ 初始化结果。
 
         返回 {worker_id: (ok, message)}；超时未上报的 worker 不会出现在结果里。
+        初始化上报由 `_init_watch_loop` 统一消费（它是 init_queue 的唯一读者），
+        这里只读它整理好的状态表。
         """
         if not worker_ids:
             return {}
         deadline = time.time() + self._init_wait_timeout
         status: dict[int, tuple[bool, str]] = {}
-        loop = asyncio.get_event_loop()
         while len(status) < len(worker_ids):
             remaining = deadline - time.time()
             if remaining <= 0:
                 break
+            await asyncio.sleep(0.05)
+            for wid in worker_ids:
+                if wid in status:
+                    continue
+                item = self._init_status.get(wid)
+                if item is not None:
+                    status[wid] = item
+                    self._init_status.pop(wid, None)
+        return status
+
+    async def _init_watch_loop(self):
+        """消费 worker 的初始化上报，维护"就绪"集合与最近失败时间。
+
+        任务**只能**派发给已就绪的 worker：初始化失败（或还没完成）的 worker
+        接到任务后会连同在途请求一起退出——2026-12-06 压测实测：扩容时新 worker
+        的 InitConnect 被客户端拒绝（"返回ID小于0"），该 worker 随即退出，
+        它的 4 个在途请求被中断，客户端拿到错误。
+        """
+        loop = asyncio.get_event_loop()
+        while self._running:
             try:
                 item = await loop.run_in_executor(
-                    None, lambda t=min(1.0, remaining): self.init_queue.get(timeout=t)
+                    None, lambda: self.init_queue.get(timeout=0.5)
                 )
             except queue.Empty:
                 continue
+            except asyncio.CancelledError:
+                return
             except Exception:
                 continue
             try:
                 wid, ok, msg = item
+                wid = int(wid)
+                ok = bool(ok)
             except Exception:
                 continue
-            if wid in worker_ids:
-                status[wid] = (bool(ok), str(msg))
-        return status
+            self._init_status[wid] = (ok, str(msg))
+            info = self.workers.get(wid)
+            if ok:
+                self._worker_ready.add(wid)
+                if info is not None:
+                    info.state = WorkerState.IDLE
+            else:
+                self._worker_ready.discard(wid)
+                if info is not None:
+                    info.state = WorkerState.ERROR
+                # 客户端拒绝新连接（连接数打满/客户端繁忙）——短期内不要再扩容
+                self._last_init_failure_time = time.time()
+
+    def _is_worker_ready(self, wid: int) -> bool:
+        """worker 是否可以接单。
+
+        优先看初始化上报；若上报迟迟不来（初始化异常慢），超过等待时间后按
+        "可用"处理，避免因为丢了一条上报就让整个池不可用。
+        """
+        if wid in self._worker_ready:
+            return True
+        spawned = self._spawned_at.get(wid)
+        if spawned is not None and time.time() - spawned > self._init_wait_timeout:
+            return True
+        return False
 
     async def _probe_healthy(self) -> tuple[bool, str]:
         """用一次真实的 DLL 调用验证池是否真的可用（不能只看进程存活）。"""
@@ -306,6 +362,8 @@ class PoolManager:
             info = self.workers.pop(wid)
             self._worker_task_counts.pop(wid, None)
             self._spawned_at.pop(wid, None)
+            self._worker_ready.discard(wid)
+            self._init_status.pop(wid, None)
             try:
                 info.process.join(timeout=0)   # 进程已退出，非阻塞回收
             except Exception:
@@ -393,7 +451,7 @@ class PoolManager:
             log_level=self.config.log_level,
         )
         info = WorkerInfo(
-            id=worker_id, process=process, state=WorkerState.IDLE, task_queue=worker_queue
+            id=worker_id, process=process, state=WorkerState.INITIALIZING, task_queue=worker_queue
         )
         self.workers[worker_id] = info
         self._spawned_at[worker_id] = time.time()
@@ -521,11 +579,14 @@ class PoolManager:
         task_id = self._next_task_id
         self._next_task_id += 1
 
-        # 只在**存活**的 worker 中挑负载最小的一个，任务直接投到它自己的队列
+        # 只在**存活且已就绪**的 worker 中挑负载最小的一个，任务直接投到它自己的队列
         # （共享队列时代"归属"只是猜测，任务可能落到别的 worker 上）
+        # 就绪 = TQ 初始化成功：未就绪的 worker 可能随时初始化失败退出，
+        # 投给它的任务会跟着一起死。
         candidates = [
             (wid, info) for wid, info in self.workers.items()
             if info.process.is_alive() and info.task_queue is not None
+            and self._is_worker_ready(wid)
         ]
         if not candidates:
             self._next_task_id -= 1
@@ -544,7 +605,11 @@ class PoolManager:
 
         future = asyncio.Future()
         self._pending[task_id] = future
-        self._last_activity_time = time.time()
+        if not _internal:
+            # 只有**外部请求**算"用户活动"：健康检查/探针是内部任务，
+            # 若它们也刷新这个时间戳，池就永远等不到空闲，缩容永远不会触发
+            # （2026-12-06 压测实测：压测结束后 90s 仍是 8 个 worker）。
+            self._last_activity_time = time.time()
 
         self._pending_task_workers[task_id] = assigned_worker
         self._worker_task_counts[assigned_worker] = self._worker_task_counts.get(assigned_worker, 0) + 1
@@ -650,8 +715,8 @@ class PoolManager:
                     continue
                 n_workers = len(self.workers)
                 n_pending = len(self._pending)
-                if n_pending > 0:
-                    self._last_activity_time = time.time()
+                # 注意：这里**不**刷新 _last_activity_time —— 活动时间只在 submit()
+                # 里为外部请求刷新；内部探针/健康检查不算用户活动。
 
                 if n_workers > 0 and n_pending >= n_workers and n_workers < self.config.max_workers:
                     self._scale_up_streak += 1
@@ -678,6 +743,16 @@ class PoolManager:
         if self._consecutive_init_failures >= MAX_CONSECUTIVE_INIT_FAILURES:
             self.logger.debug(
                 "scale_up 跳过: 连续 %d 次 worker 初始化失败", self._consecutive_init_failures
+            )
+            return False
+        # 刚发生过初始化失败 → 多半是客户端拒绝新连接（连接数打满/客户端繁忙）。
+        # 实测（2026-12-06 压测）：TdxW 客户端在 ~7 个并发连接时会拒绝新的
+        # InitConnect（"返回ID小于0"）。此时继续扩容只会撞墙，先歇一会儿。
+        since_failure = time.time() - self._last_init_failure_time
+        if self._last_init_failure_time and since_failure < SCALE_UP_BACKOFF:
+            self.logger.debug(
+                "scale_up 跳过: %.0fs 前刚发生过初始化失败（退避 %.0fs）",
+                since_failure, SCALE_UP_BACKOFF,
             )
             return False
         if len(self.workers) < self.config.max_workers:

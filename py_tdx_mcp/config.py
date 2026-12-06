@@ -93,7 +93,10 @@ class Config:
     host: str = "0.0.0.0"
     ports: list[int] = field(default_factory=lambda: [3100])
     min_workers: int = 2
-    max_workers: int = 8
+    # max_workers 上限 4：实测吞吐在 4 个 worker 见顶（2→51 rps，4→64 rps，
+    # 6→59 rps），瓶颈在 TdxW 客户端而不是池；再往上加反而会被客户端拒绝
+    # InitConnect（"返回ID小于0"）。
+    max_workers: int = 4
     dll_path: str = ""
     auth_token: str | None = None
     tdxw_path: str = ""
@@ -171,7 +174,7 @@ class Config:
             host=os.environ.get("TDX_HOST", "0.0.0.0"),
             ports=ports,
             min_workers=int(os.environ.get("TDX_MIN_WORKERS", "2")),
-            max_workers=int(os.environ.get("TDX_MAX_WORKERS", "8")),
+            max_workers=int(os.environ.get("TDX_MAX_WORKERS", "4")),
             dll_path=dll_path,
             auth_token=os.environ.get("MCP_AUTH_TOKEN"),
             tdxw_path=tdxw_path,

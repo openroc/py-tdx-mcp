@@ -11,6 +11,9 @@ dependencies = [
 [project.scripts]
 tdx-mcp = "py_tdx_mcp.main:main"
 
+[project.optional-dependencies]
+dev = ["pytest>=8.0", "pytest-asyncio>=0.23"]
+
 [build-system]
 requires = ["setuptools>=61.0"]
 build-backend = "setuptools.build_meta"
