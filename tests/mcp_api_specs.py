@@ -344,7 +344,8 @@ SPECS: dict[str, Spec] = {
         {"blockCode": "ZZAPITEST", "stocks": ["600519.SH"], "show": False}, "top",
         ["ErrorId", "Error", "run_id"],
         skip="有副作用，由 test_sector_lifecycle 统一覆盖",
-        note="文档参数顺序是 (block_code, stocks)，MCP 是 (stocks, blockCode)（与 Node 一致）",
+        note="文档函数签名写作 (block_code, stocks)，MCP 公布为 (stocks, blockCode)（与 Node 一致）；"
+             "MCP 是命名参数，与顺序无关",
     ),
     "send_message": _s(
         "send_message", "send_message", {"message": "py-tdx-mcp 接口自检"}, "envelope", [],
