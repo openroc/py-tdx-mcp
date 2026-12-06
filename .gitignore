@@ -9,3 +9,10 @@ __pycache__/
 logs/
 
 py_tdx_mcp.egg-info/
+
+# 打包产物
+build/
+dist/
+*.egg-info/
+
+.pytest_cache/
