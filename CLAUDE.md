@@ -76,6 +76,11 @@ HTTP POST /mcp → handle_mcp() → route_tool_call()
 - Health check loop: every 30s calls `get_trading_calendar`; **two consecutive** failures are required before
   triggering a full `reinitialize()` (a single transient hiccup must not interrupt live requests)
 - `reinitialize()` stops workers, drains queues, restarts — used after tdxw.exe restarts
+- **Startup window**: the pool is only built once the client is ready, so `submit()` waits (bounded by the task
+  timeout) instead of failing fast with "Pool not running". Once the pool has been built (`_bootstrap_done`),
+  a rebuild again rejects external requests fast with "Pool reinitializing".
+- **Errors are never masked**: `main._normalize_response()` keeps a non-"0" `ErrorId` as-is (like Node's
+  `toUnified`), so "DLL 未连接" surfaces as an error instead of "success with empty data".
 - Connection file: each worker creates a unique `tms_remote_<timestamp>_<pid>_<random>.py` file in the TdxW directory for IPC
 
 **Self-healing (pool rebuild → client restart):**
