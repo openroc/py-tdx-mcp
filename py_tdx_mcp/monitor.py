@@ -101,23 +101,28 @@ class TdxMonitor:
             self.logger.warning("tasklist 进程检测失败: %s", e)
             return True  # fail-safe: 不确定时不启动新实例
 
-    def is_running_cached(self, max_age: float = 10.0) -> bool:
+    async def is_running_cached(self, max_age: float = 10.0) -> bool:
         """带缓存的进程检测。
 
         _is_running() 每次都会拉起一个 PowerShell 进程（几百毫秒），
         调用方（如启动建池流程）不应该高频重复调用。
+        进程检测走 executor，避免阻塞事件循环。
         """
         now = time.time()
         if self._running_state_time and now - self._running_state_time < max_age:
             return self._running_state
-        self._running_state = self._is_running()
-        self._running_state_time = now
+        loop = asyncio.get_event_loop()
+        self._running_state = await loop.run_in_executor(None, self._is_running)
+        self._running_state_time = time.time()
         return self._running_state
 
     def kill_tdxw(self) -> bool:
         """强制结束 tdxw.exe 进程（进程还在但 TQ 已死时使用）。
 
         按可执行文件路径精确匹配，避免误杀机器上其它目录的 TdxW.exe 实例。
+
+        注意：内部是同步的 PowerShell 调用（最长 20s），调用方在事件循环里
+        必须走 kill_tdxw_async()，否则会卡住整个服务器。
         """
         script = (
             "$target = '{target}'\n"
@@ -146,6 +151,11 @@ class TdxMonitor:
             self.logger.warning("结束 TdxW.exe 异常: %s", e)
             return False
 
+    async def kill_tdxw_async(self) -> bool:
+        """kill_tdxw 的异步版本：PowerShell 调用走 executor，不阻塞事件循环。"""
+        loop = asyncio.get_event_loop()
+        return await loop.run_in_executor(None, self.kill_tdxw)
+
     async def request_restart(self, reason: str = "") -> bool:
         """请求重启 tdxw.exe 客户端。
 
@@ -153,7 +163,7 @@ class TdxMonitor:
         （检测到进程消失 → 启动 → GUI 登录 → 池重建）。
         """
         self.logger.warning("请求重启 TdxW.exe 客户端: %s", reason or "未说明原因")
-        killed = self.kill_tdxw()
+        killed = await self.kill_tdxw_async()
         if killed:
             # 让 HealthCheckLoop 在客户端重启窗口内跳过探针
             self.pool._monitor_restart_pending = True
@@ -161,6 +171,11 @@ class TdxMonitor:
         # 进程可能本来就不在（或杀不掉）→ 交由监控主循环 5 秒内自行检测
         self.logger.warning("未能结束 TdxW.exe 进程，交由监控主循环处理")
         return False
+
+    async def _ensure_shortcut_async(self) -> bool:
+        """_ensure_shortcut 的异步版本：PowerShell 调用走 executor。"""
+        loop = asyncio.get_event_loop()
+        return await loop.run_in_executor(None, self._ensure_shortcut)
 
     def _ensure_shortcut(self):
         """使用 PowerShell COM 创建快捷方式（实现自动登录）"""
@@ -204,7 +219,7 @@ class TdxMonitor:
 
         started = False
         # 方案0：快捷方式优先（自动登录）
-        self._ensure_shortcut()
+        await self._ensure_shortcut_async()
         if os.path.isfile(self.shortcut_path):
             self.logger.info("方案0: 使用快捷方式启动: %s", self.shortcut_path)
             try:
@@ -214,7 +229,7 @@ class TdxMonitor:
                     creationflags=subprocess.CREATE_NO_WINDOW,
                 )
                 await asyncio.sleep(POST_START_WAIT)
-                if self._is_running():
+                if await self.is_running_cached():
                     self.logger.info("TdxW.exe 已启动（快捷方式）")
                     started = True
                 else:
@@ -232,7 +247,7 @@ class TdxMonitor:
                     creationflags=subprocess.CREATE_NO_WINDOW,
                 )
                 await asyncio.sleep(POST_START_WAIT)
-                if self._is_running():
+                if await self.is_running_cached():
                     self.logger.info("TdxW.exe 已启动（直接启动）")
                     started = True
                 else:
@@ -247,14 +262,12 @@ class TdxMonitor:
 
     async def _run(self):
         await asyncio.sleep(POST_START_WAIT)
-        self._ensure_shortcut()
+        await self._ensure_shortcut_async()
 
         while self._running:
             try:
-                running = self._is_running()
+                running = await self.is_running_cached()
                 now = time.time()
-                self._running_state = running
-                self._running_state_time = now
                 self.logger.debug("TdxW.exe 检测结果: %s", "运行中" if running else "未运行")
 
                 if not running:

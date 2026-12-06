@@ -100,6 +100,7 @@ class HealthCheckLoop:
                 fallback = await self.pool.submit("get_market_data", "000001.SH", "", "", "1d", 0, 1)
                 if fallback.get("ErrorId") == "0":
                     logger.info("Health check fallback OK, skipping reinit")
+                    self._consecutive_failures = 0
                     continue
 
                 self._consecutive_failures += 1
@@ -718,7 +719,7 @@ async def _client_ready(monitor) -> bool:
     """
     if monitor is None:
         return True
-    if not monitor.is_running_cached():
+    if not await monitor.is_running_cached():
         return False
     helper = monitor.login_helper
     if helper is not None and helper.pending:

@@ -59,17 +59,22 @@ py_tdx_mcp/
 ```
 HTTP POST /mcp → handle_mcp() → route_tool_call()
     → PoolManager.submit() → asyncio Future
-    → main process puts Task onto mp.Queue (task_queue)
-    → TqWorker (subprocess) picks up Task, calls TqWrapper method
-    → TqWorker puts Result onto result_queue
+    → main process puts Task onto the *selected* worker's own mp.Queue
+    → that TqWorker (subprocess) picks up Task, calls TqWrapper method
+    → TqWorker puts Result onto the shared result_queue
     → PoolManager._result_loop() drains result_queue, resolves Future
     → JSON-RPC response
 ```
 
 **Key design decisions:**
 - Multiprocessing (not threading) for true parallelism — the TQ DLL is not thread-safe
+- **Per-worker task queues**: each worker owns a private `mp.Queue`. `submit()` picks the least loaded *alive*
+  worker and puts the task straight into its queue, so task ownership is real (not a guess) and the stop sentinel
+  can only reach its own target. `stop()`/`scale_down()` terminate a worker that does not exit within the join
+  timeout — otherwise it would linger as a zombie process the pool no longer tracks.
 - Worker warmup: each worker pre-calls `get_market_data` and `get_trading_calendar` up to 5 times on startup to ensure TQ data is loaded before serving requests
-- Health check loop: every 30s calls `get_trading_calendar`; on failure, triggers full `reinitialize()` of all workers
+- Health check loop: every 30s calls `get_trading_calendar`; **two consecutive** failures are required before
+  triggering a full `reinitialize()` (a single transient hiccup must not interrupt live requests)
 - `reinitialize()` stops workers, drains queues, restarts — used after tdxw.exe restarts
 - Connection file: each worker creates a unique `tms_remote_<timestamp>_<pid>_<random>.py` file in the TdxW directory for IPC
 
@@ -87,12 +92,20 @@ HTTP POST /mcp → handle_mcp() → route_tool_call()
 - A worker that cannot initialize the DLL **or fails its 5 warmup attempts exits** instead of serving errors;
   the pool pulls up a replacement (`_watchdog_loop`, every 5s). Tasks assigned to a dead worker fail immediately
   (`_fail_tasks_of_worker`) instead of hanging for the 30s submit timeout.
-- A worker that dies within `SPAWN_GRACE` (20s) counts as an init failure. After `MAX_CONSECUTIVE_INIT_FAILURES` (3)
+- A worker that dies within `SPAWN_GRACE` (30s) counts as an init failure. After `MAX_CONSECUTIVE_INIT_FAILURES` (3)
   the pool stops auto-replenishing *and* stops auto-scaling, waiting for the health check to rebuild the pool —
   otherwise a broken client would cause an endless spawn loop.
-- Startup order: `_bootstrap_pool()` waits for the client to be running (and GUI-logged-in when a login helper is
-  configured) before building the pool, so the pool is never built against a not-yet-ready client.
+- The failure counter is reset as soon as enough workers are alive past the grace period (an unrelated crash of a
+  single worker must not permanently disable auto-replenish).
+- Startup order: `_bootstrap_pool()` waits for the client to be running before building the pool, so the pool is
+  never built against a not-yet-ready client. Readiness means "the client process is running and no GUI login is
+  pending" — **not** "a login succeeded in this process" (the client may have been logged in long before we started).
   `pool._bootstrap_done` marks that first build; the monitor skips its own rebuild until then.
+
+**Blocking calls:**
+- Anything that blocks (PowerShell/subprocess in `monitor.py`, `process.join()` in `pool.py`) must run through
+  `loop.run_in_executor(...)`. `monitor.is_running_cached()`, `monitor.kill_tdxw_async()` and
+  `monitor._ensure_shortcut_async()` are the async wrappers; the raw sync methods must not be awaited directly.
 
 **Logging:**
 - Main-process and worker logs end up in the same file: `<cwd>/logs/tdx-<date>.log` (plus stderr).
