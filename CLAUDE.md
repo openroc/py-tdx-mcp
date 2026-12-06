@@ -91,7 +91,12 @@ HTTP POST /mcp → handle_mcp() → route_tool_call()
 - Health check escalation: probe fails → pool rebuild → rebuild still unusable → **restart TdxW.exe client**
   (`TdxMonitor.request_restart()`, kills the process matching `config.tdxw_path` by full path, then the monitor's
   normal loop starts/登录/重建池). Throttled: ≥10 min between restarts, ≤3 per hour.
+  The throttle entry is recorded in a `finally` — a failing `request_restart()` must still count, otherwise the
+  "≤3/hour" limit is bypassed and the escalation turns into a restart storm.
 - `HealthCheckLoop.monitor` must be assigned (`health_check.monitor = monitor`) for escalation to work.
+- If the pool is **not running** (but was built before), the health check rebuilds it instead of skipping — otherwise
+  a dead pool means the health check never works again ("process alive, service dead"). During the *initial*
+  bootstrap (`pool._bootstrap_done == False`) it still skips, to avoid a concurrent rebuild.
 
 **Worker lifecycle (fail fast, self-repair):**
 - A worker that cannot initialize the DLL **or fails its 5 warmup attempts exits** instead of serving errors;
@@ -111,6 +116,12 @@ HTTP POST /mcp → handle_mcp() → route_tool_call()
 - Anything that blocks (PowerShell/subprocess in `monitor.py`, `process.join()` in `pool.py`) must run through
   `loop.run_in_executor(...)`. `monitor.is_running_cached()`, `monitor.kill_tdxw_async()` and
   `monitor._ensure_shortcut_async()` are the async wrappers; the raw sync methods must not be awaited directly.
+
+**PowerShell scripts:**
+- Build them with **string concatenation, never `.format()`/f-string**. PowerShell is full of `{ }`
+  (`Where-Object { ... }`, `ForEach-Object { ... }`); a `.format()` template must double every brace, and a single
+  missed pair turns `"{ $_.Path -eq $target }"` into a field lookup → `KeyError(' $_')` — which silently disabled the
+  "restart TdxW.exe client" escalation for hours (2026-12-06 incident).
 
 **Logging:**
 - Main-process and worker logs end up in the same file: `<cwd>/logs/tdx-<date>.log` (plus stderr).
