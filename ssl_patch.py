@@ -1,14 +1,8 @@
-import ssl
-import os
+"""兼容入口：Windows 证书库损坏的容错补丁已内置到 `py_tdx_mcp/__init__.py`。
 
-_orig = ssl.SSLContext._load_windows_store_certs
+补丁必须随包安装（服务器在 import aiohttp 之前就要生效），因此实现放在包内；
+本文件仅为兼容旧调用方式而保留——导入它等价于导入 `py_tdx_mcp`。
+"""
+from py_tdx_mcp import _patch_ssl_default_certs  # noqa: F401
 
-def _patched(self, storename, purpose=None):
-    try:
-        return _orig(self, storename, purpose)
-    except ssl.SSLError:
-        cert_file = os.environ.get("SSL_CERT_FILE") or os.path.join(os.environ.get("TEMP", "/tmp"), "cacert.pem")
-        if os.path.exists(cert_file):
-            self.load_verify_locations(cafile=cert_file)
-
-ssl.SSLContext._load_windows_store_certs = _patched
+_patch_ssl_default_certs()

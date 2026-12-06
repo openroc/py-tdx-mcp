@@ -1,5 +1,6 @@
 """主入口，aiohttp HTTP 服务器"""
-import ssl_patch  # noqa: E402 修复 Windows 证书存储损坏问题
+# 注意：Windows 证书库损坏的容错补丁在 py_tdx_mcp/__init__.py 里（必须早于
+# `import aiohttp` 生效），不要在这里再单独 import 仓库根目录的 ssl_patch。
 
 import asyncio
 import json
@@ -111,7 +112,7 @@ class HealthCheckLoop:
                         )
                     continue
 
-                result = await self.pool.submit("get_trading_calendar", "SH", "", "", 5, 8000)
+                result = await self.pool.submit("get_trading_calendar", "SH", "", "", 5, 8000, _internal=True)
                 if result.get("ErrorId") == "0" and result.get("Date"):
                     self._consecutive_failures = 0
                     self._reinit_cooldown = 60.0
@@ -120,7 +121,7 @@ class HealthCheckLoop:
 
                 logger.warning("Health check primary probe failed (ErrorId=%s), trying fallback", result.get("ErrorId"))
                 # fallback 用轻量的单股查询（get_market_data 要拉 K 线，明显更重）
-                fallback = await self.pool.submit("get_stock_info", "000001.SZ", 5000)
+                fallback = await self.pool.submit("get_stock_info", "000001.SZ", 5000, _internal=True)
                 if fallback.get("ErrorId") == "0":
                     logger.info("Health check fallback OK, skipping reinit")
                     self._consecutive_failures = 0
