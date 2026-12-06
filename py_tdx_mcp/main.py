@@ -188,8 +188,13 @@ def _normalize_response(name: str, result: dict) -> dict:
     """Normalize response to match Node server's toUnified + per-tool format."""
     if not isinstance(result, dict):
         return {"ErrorId": "0", "Data": result}
-    if "ErrorId" not in result or not isinstance(result.get("ErrorId"), str) or not result["ErrorId"]:
+    error_id = result.get("ErrorId")
+    if not isinstance(error_id, str) or not error_id:
         return {"ErrorId": "0", "Data": result}
+    if error_id != "0":
+        # 工具层错误必须原样保留（与 Node 的 toUnified 一致）：
+        # 否则"DLL 未连接"这类故障会被伪装成"成功但数据为空"
+        return {"ErrorId": error_id, "Data": result.get("Data"), "Error": result.get("Error", "")}
 
     if name in ("get_stock_list", "get_stock_list_in_sector", "get_sector_list"):
         return {"ErrorId": "0", "Data": result.get("Value", result.get("Data", []))}

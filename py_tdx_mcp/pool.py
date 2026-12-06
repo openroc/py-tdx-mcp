@@ -483,12 +483,31 @@ class PoolManager:
             self._pending_task_workers.pop(tid, None)
             self._pending.pop(tid, None)
 
+    async def _wait_until_serving(self, timeout: float, internal: bool) -> bool:
+        """等待池可以接收任务。
+
+        建池要等客户端就绪（可能几十秒），这期间的请求应该等待而不是立刻失败。
+        外部请求还要等重建结束（重建期间不接受新任务）。
+        """
+        deadline = time.monotonic() + timeout
+        while True:
+            if self._running and (internal or not self._reinitializing):
+                return True
+            if time.monotonic() >= deadline:
+                return False
+            await asyncio.sleep(0.1)
+
     async def submit(self, method: str, *args, _timeout: int = 30, _internal: bool = False, **kwargs) -> dict:
-        if not self._running:
-            return {"ErrorId": "-1", "Error": "Pool not running"}
-        if self._reinitializing and not _internal:
-            # 重建期间不接受外部请求（探针用 _internal 旁路）
-            return {"ErrorId": "-1", "Error": "Pool reinitializing, try again later"}
+        deadline = time.monotonic() + _timeout
+        if not self._running or (self._reinitializing and not _internal):
+            if self._bootstrap_done:
+                # 池已经建过：重建/停止期间快速失败（保持原有语义）
+                if not self._running:
+                    return {"ErrorId": "-1", "Error": "Pool not running"}
+                return {"ErrorId": "-1", "Error": "Pool reinitializing, try again later"}
+            # 首次建池期间（要等客户端就绪）→ 有限等待，而不是立刻失败
+            if not await self._wait_until_serving(_timeout, _internal):
+                return {"ErrorId": "-1", "Error": "Pool not ready"}
 
         task_id = self._next_task_id
         self._next_task_id += 1
@@ -526,7 +545,9 @@ class PoolManager:
         await loop.run_in_executor(None, worker_info.task_queue.put, task)
 
         try:
-            result = await asyncio.wait_for(future, timeout=_timeout)
+            # 等待池就绪已经花掉了一部分超时预算，任务本身只能用剩下的时间
+            remain = max(0.1, deadline - time.monotonic())
+            result = await asyncio.wait_for(future, timeout=remain)
             return result if isinstance(result, dict) else {"ErrorId": "0", "Data": result}
         except asyncio.TimeoutError:
             return {"ErrorId": "-2", "Error": f"Task {method} timeout"}
