@@ -147,10 +147,28 @@ jobs:
       # PyPI Trusted Publishing（OIDC）：不需要存 API token，
       # 需要在 PyPI 项目页把本仓库的该 workflow 配成 trusted publisher。
       id-token: write
+    env:
+      # 两种发布方式二选一：
+      #   1) 配了仓库 secret PYPI_API_TOKEN → 走 token 发布（首次发版必须用这个，
+      #      因为 Trusted Publishing 要求 PyPI 上已存在该项目才能配置授权）；
+      #   2) 没配 secret → 走 Trusted Publishing（OIDC），零长期凭据。
+      TWINE_PASSWORD: ${{ secrets.PYPI_API_TOKEN }}
     steps:
       - uses: actions/download-artifact@v4
         with:
           name: dist
           path: dist/
 
-      - uses: pypa/gh-action-pypi-publish@release/v1
+      - name: 发布（API token）
+        if: env.TWINE_PASSWORD != ''
+        uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          user: __token__
+
+      - name: 发布（Trusted Publishing）
+        if: env.TWINE_PASSWORD == ''
+        uses: pypa/gh-action-pypi-publish@release/v1
+        env:
+          # 明确清空，避免 action 把空 token 当成凭据、跳过 OIDC 换 token
+          TWINE_USERNAME: ''
+          TWINE_PASSWORD: ''

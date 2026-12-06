@@ -362,7 +362,14 @@ dist\tdx-mcp.exe --port 3100
 | `test` | push / PR | Windows + Python 3.10/3.11/3.12 跑 `pytest tests`（CI 上没有通达信客户端，需要实调服务的一致性用例会自行跳过，只看 schema/文档的部分照常运行） |
 | `build` | push / PR | `python -m build` → `twine check` → 装一遍 wheel 验证 `tdx-mcp` 入口 → 上传 `dist/` 为 workflow artifact |
 | `exe` | push / PR | `pyinstaller pyinstaller.spec` → `tdx-mcp.exe --help` 冒烟 → 上传 `tdx-mcp-win-x64` artifact |
-| `publish` | 推 `v*` tag | 把 artifact 发布到 PyPI（**Trusted Publishing / OIDC**，无需存 API token；需先在 PyPI 项目页把本仓库的该 workflow 配成 trusted publisher） |
+| `publish` | 推 `v*` tag | 把 artifact 发布到 PyPI（见下） |
+
+**发布到 PyPI 的两种方式**（工作流自动二选一）：
+
+| 方式 | 条件 | 步骤 |
+|---|---|---|
+| **API token** | 仓库里配了 secret `PYPI_API_TOKEN` | PyPI → Account → API tokens → 建一个带 `pypi` scope 的 token（**首次发版用这个**：Trusted Publishing 要求 PyPI 上已存在该项目才能配置授权）→ 存进仓库 Settings → Secrets → Actions → `PYPI_API_TOKEN` |
+| **Trusted Publishing** | 没有该 secret | PyPI 项目页 → Publishing → add a trusted publisher：owner `openroc`、repo `py-tdx-mcp`、workflow `ci.yml`、environment `pypi`（零长期凭据） |
 
 发布前记得先改 `pyproject.toml` 里的 `version`（PyPI 不允许重复版本号）；发 tag 前
 先确认 `py_tdx_mcp/__init__.py` 的 `__version__` 与之一致（MCP `serverInfo` 用的是它）。
