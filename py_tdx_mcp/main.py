@@ -1041,5 +1041,14 @@ async def main():
         await pool.stop()
 
 
-if __name__ == "__main__":
+def cli():
+    """控制台入口（同步包装）。
+
+    `pyproject.toml` 的 `[project.scripts] tdx-mcp` 指向这里：entry point 是**同步**调用，
+    直接指向 async 的 `main()` 会只返回一个协程、什么都不干（"coroutine was never awaited"）。
+    """
     asyncio.run(main())
+
+
+if __name__ == "__main__":
+    cli()
