@@ -842,6 +842,7 @@ async def handle_health(request):
     alive = sum(1 for info in pool.workers.values() if info.process.is_alive())
     return web.json_response({
         "status": "ok" if pool._running else "stopped",
+        "version": __version__,
         "workers": len(pool.workers),
         "alive_workers": alive,
         "running": pool._running
@@ -969,6 +970,9 @@ async def main():
     parser.add_argument("--http", action="store_true", help="启用 HTTP 模式")
     parser.add_argument("--port", type=int, nargs="+", default=[3100], help="端口（可指定多个，如 3100 3101）")
     parser.add_argument("--dll-path", type=str, default="", help="TQ DLL 路径")
+    # 服务未启动时也能查版本：argparse 直接打印并退出（exit code 0），
+    # 不碰 DLL / 不建池，纯本地动作。
+    parser.add_argument("--version", action="version", version=f"tdx-mcp {__version__}")
     parser.add_argument("--log-level", default="INFO", choices=["DEBUG", "INFO", "WARN", "ERROR"])
     args = parser.parse_args()
 

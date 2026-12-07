@@ -51,3 +51,34 @@ def test_serverinfo_version_matches_package():
         r.raise_for_status()
         info = json.loads(r.text)["result"]["serverInfo"]
     assert info["version"] == __version__, info
+
+
+def test_health_returns_version():
+    """/health 要返回版本号（服务在跑、池未就绪时也要能查到版本）。"""
+    with httpx.Client(timeout=30) as c:
+        try:
+            c.get(BASE_URL + "/health", timeout=5)
+        except Exception as exc:
+            pytest.skip(f"MCP 服务不可达 {BASE_URL}（{exc}）")
+        r = c.get(BASE_URL + "/health", timeout=10)
+    r.raise_for_status()
+    body = json.loads(r.text)
+    assert body.get("version") == __version__, body
+
+
+def test_cli_version_flag():
+    """`--version` 要能打印版本号并以 0 退出（不依赖服务在跑）。"""
+    import subprocess
+
+    env = dict(os.environ)
+    env["PYTHONPATH"] = str(ROOT) + os.pathsep + env.get("PYTHONPATH", "")
+    proc = subprocess.run(
+        [sys.executable, "-m", "py_tdx_mcp.main", "--version"],
+        cwd=str(ROOT),
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert __version__ in proc.stdout, proc.stdout
