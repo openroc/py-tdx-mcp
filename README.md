@@ -98,7 +98,14 @@ scripts\start_tdx_mcp.cmd
 
 ```bash
 curl http://localhost:3100/health
-# {"status":"ok","workers":2,"alive_workers":2,"running":true}
+# {"status":"ok","version":"1.0.6","workers":2,"alive_workers":2,"running":true}
+```
+
+`/health` 带版本号，**服务没起来时**用命令行查：
+
+```bash
+tdx-mcp --version          # → tdx-mcp 1.0.6（exit code 0，不碰 DLL、不建池）
+tdx-mcp.exe --version      # 冻结版同样支持
 ```
 
 ### 4. 接到 MCP 客户端
@@ -125,7 +132,7 @@ MCP 客户端需要指向 `POST /mcp` 并发送 JSON-RPC 2.0。常见配置形�
 | 方法 | 路径 | 说明 |
 |------|------|------|
 | `POST` | `/mcp` | JSON-RPC 2.0：`initialize` / `tools/list` / `tools/call` |
-| `GET` | `/health` | 健康检查（worker 数、存活数、池状态） |
+| `GET` | `/health` | 健康检查（版本号、worker 数、存活数、池状态） |
 | `GET` | `/mcp` | SSE 未实现，返回 400（请用 POST） |
 
 调用示例：
@@ -235,6 +242,7 @@ curl -s -X POST http://localhost:3100/mcp \
 ```
 --port 3100 3101 3102   监听端口（可多个）
 --dll-path <path>       TQ DLL 路径（覆盖环境变量与 config.ini）
+--version               打印版本号后退出（服务未启动也能查）
 --log-level DEBUG|INFO|WARN|ERROR
 ```
 
