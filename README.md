@@ -345,7 +345,7 @@ python H:\code\node-tdx-mcp\src\bin\mcp-test-all.py --host localhost --port 3100
 python -m pip install build twine
 python -m build            # 产出 dist/*.whl 与 dist/*.tar.gz
 twine check dist/*
-pip install dist/py_tdx_mcp-1.0.6-py3-none-any.whl
+pip install dist/py_tdx_mcp-1.0.7-py3-none-any.whl
 tdx-mcp --help             # 控制台入口
 
 # 2) 单文件 exe（给没装 Python 的同事用）

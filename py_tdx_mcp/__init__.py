@@ -1,7 +1,7 @@
 """py-tdx-mcp: Python TDX MCP Server"""
 import sys
 
-__version__ = "1.0.6"
+__version__ = "1.0.7"
 
 
 def _patch_console_encoding() -> None:
