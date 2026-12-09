@@ -144,16 +144,20 @@
 
 ## 错误可见性与协议健壮性回归（2026-12-09 新增）
 
-深审之后新增两组**行为**用例（不依赖文档，只看行为契约）：
+深审之后新增四组**行为**用例（不依赖文档，只看行为契约）：
 
 | 用例文件 | 条数 | 覆盖 |
 |----------|------|------|
 | `tests/test_error_visibility.py` | 7 | 失败不再被伪装成"成功 + 空数据"：专业数据族与 `price_df` 全部失败回 `ErrorId:"-7"`、部分失败附 `Errors`；`get_market_updown_count` 不再把池故障/DLL 报错折算成 0；`get_sector_list` 不再把 DLL 报错伪装成空板块列表 |
 | `tests/test_protocol_robustness.py` | 23 | JSON-RPC 层：非法 JSON → `-32700`、body 非对象 → `-32600`、`params`/`arguments` 非对象 → `-32602`、`notifications/initialized` → 202；必填参数缺失 → `ErrorId:"-5"`；整数入参不再被静默改成另一个语义（`count="10"` → 10，转不了 → `-5`）；列表入参传字符串不再被拆成字符 |
+| `tests/test_security_config.py` | 23 | `send_file` 目录白名单（越界 / `..` 穿越被挡）；`TDX_PORT` / worker 数量的非法值给可读报错而不是裸栈；监听地址判定 |
+| `tests/test_pool_dispatch.py` + `tests/test_monitor_start.py` | 6 | 池的任务投递：投递失败不再泄漏 pending/计数，投递到死 worker 会换一个重投；客户端启动判据不再用 10 秒陈旧缓存（否则会重复启动第二个客户端实例） |
 
 ```bash
-python -m pytest tests -q        # 221 passed, 11 skipped
+python -m pytest tests -q        # 250 passed, 11 skipped
 ```
+
+> 基线是 `191 passed, 11 skipped`；本轮新增 59 条（7 + 23 + 23 + 6）。
 
 ## 复现
 
