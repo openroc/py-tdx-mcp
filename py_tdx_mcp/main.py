@@ -204,18 +204,6 @@ class HealthCheckLoop:
         return ok
 
 
-def _convert_stocks_to_str(stocks: list) -> str:
-    """将股票代码列表转换为 'market#code|market#code' 格式"""
-    suffix_map = {'SZ': '0', 'SH': '1', 'BJ': '2'}
-    result = []
-    for code in stocks:
-        if '.' in code:
-            code_part, suffix = code.rsplit('.', 1)
-            market_num = suffix_map.get(suffix.upper(), suffix.upper())
-            result.append(f"{market_num}#{code_part}")
-    return "|".join(result)
-
-
 def _normalize_response(name: str, result: dict) -> dict:
     """Normalize response to match Node server's toUnified + per-tool format."""
     if not isinstance(result, dict):
@@ -316,8 +304,8 @@ def _strip_run_id(result):
 def _msg_to_error(result):
     """把客户端交互类接口的 Msg 字段改名为 Error。
 
-    TQ DLL 的客户端交互接口（UserBlockControl / SetResToMain / ReFreshCache*）
-    用 `Msg` 回消息，而上游文档（docs/mcp-api/create_sector.md 等）的返回值表
+    TQ DLL 的客户端交互接口（板块操作 / 自选股 / 刷新）用 `Msg` 回消息，
+    而上游文档（docs/mcp-api/create_sector.md 等）的返回值表
     统一是 `{ErrorId, Error, run_id}`，这里只改字段名，值不变。
     """
     if not isinstance(result, dict) or "Msg" not in result:
@@ -347,19 +335,38 @@ def _shape_divid_factors(result):
     return out
 
 
+#: 市场后缀 → 市场代码（IPO 的 setcode，见 get_ipo_info.md）
+_MARKET_CODE = {"SZ": "0", "SH": "1", "BJ": "2"}
+
+
 def _shape_ipo_info(result):
-    """新股申购：文档里的字段名是小写的 code/name/setcode。"""
+    """新股申购：文档里的字段名是小写的 code/name/setcode。
+
+    新版 TQ DLL 返回的 code 带市场后缀（如 688815.SH），文档约定的是裸代码
+    加 setcode（市场代码 0=深 1=沪 2=京），这里按后缀还原。
+    """
     if not isinstance(result, dict):
         return result
     value = result.get("Value")
     if not isinstance(value, list):
         return result
     rename = {"Code": "code", "Name": "name", "SetCode": "setcode"}
+    items = []
+    for item in value:
+        if not isinstance(item, dict):
+            items.append(item)
+            continue
+        row = {rename.get(k, k): v for k, v in item.items()}
+        code = row.get("code")
+        if isinstance(code, str) and "." in code:
+            base, suffix = code.rsplit(".", 1)
+            market = _MARKET_CODE.get(suffix.upper())
+            if market:
+                row["code"] = base
+                row.setdefault("setcode", market)
+        items.append(row)
     out = dict(result)
-    out["Value"] = [
-        {rename.get(k, k): v for k, v in item.items()} if isinstance(item, dict) else item
-        for item in value
-    ]
+    out["Value"] = items
     return out
 
 
@@ -518,7 +525,7 @@ async def route_tool_call(pool: PoolManager, name: str, args: dict) -> dict:
         count = args.get("count", -1)
         dividend_type = args.get("dividendType", "none")
         field_list = args.get("fieldList", [])
-        # fillData: TQ DLL 的 GetHISDATsInStr 没有向后填充能力，该参数仅保留兼容
+        # fillData: TQ DLL 的 K 线接口没有向后填充能力，该参数仅保留兼容
 
         if not stock_list:
             return {"ErrorId": "-1", "Error": "stockList 不能为空"}
@@ -528,7 +535,7 @@ async def route_tool_call(pool: PoolManager, name: str, args: dict) -> dict:
                 "Error": f"周期格式错误：{period}（支持 {', '.join(sorted(VALID_PERIODS))}）",
             }
 
-        # dividend_type: none=10, front=1, back=2 (as per tqcenter.py)
+        # dividend_type: none/front/back（新版 TQ DLL 按字符串解析复权类型）
         # 文档只允许 none/front/back；非法值不再静默回落成 0（实测 DLL 根本不区分）
         dt_text = str(dividend_type).strip().lower()
         if dt_text and dt_text not in VALID_DIVIDEND_TYPES:
@@ -536,8 +543,7 @@ async def route_tool_call(pool: PoolManager, name: str, args: dict) -> dict:
                 "ErrorId": ERR_INVALID_PARAM,
                 "Error": f"复权类型错误：{dividend_type}（支持 {', '.join(sorted(VALID_DIVIDEND_TYPES))}）",
             }
-        dt_map = {"none": 10, "front": 1, "back": 2}
-        dt = dt_map.get(dt_text or "none", 10)
+        dt = dt_text or "none"
         count = int(count) if isinstance(count, (int, float)) else -1
 
         results = {}
@@ -647,7 +653,7 @@ async def route_tool_call(pool: PoolManager, name: str, args: dict) -> dict:
                                   args.get("startTime", ""),
                                   args.get("endTime", ""),
                                   args.get("period", "1d"),
-                                  10)  # dividend_type=none，与 Node 的默认一致
+                                  "none")  # dividend_type=none，与 Node 的默认一致
             if isinstance(r, dict) and r.get("ErrorId") == "0":
                 results[code] = r
         return {"ErrorId": "0", "Data": {"dates": _extract_dates(results), "data": results}}
@@ -751,15 +757,15 @@ async def route_tool_call(pool: PoolManager, name: str, args: dict) -> dict:
         result = await pool.submit("get_more_info", args.get("stockCode", ""))
         return _filter_value_fields(result, args.get("fieldList", []))
 
-    # send_user_block - uses SetResToMain with format: XG,block_code||stocks_str||show
+    # send_user_block - 新版 TQ DLL 走 SetMsgToMain（type=1, modify_type=0）
     if name == "send_user_block":
         stocks = args.get("stocks", [])
         block_code = args.get("blockCode", "")
         show = args.get("show", False)
-        # Convert stocks to market#code format
-        stocks_str = _convert_stocks_to_str(stocks)
-        data = f"XG,{block_code}||{stocks_str}||{'1' if show else '0'}"
-        return _msg_to_error(await pool.submit("set_res_to_main", data))
+        return _msg_to_error(await pool.submit("send_user_block",
+                                  list(stocks or []),
+                                  block_code,
+                                  bool(show)))
 
     # send_message
     if name == "send_message":
