@@ -422,7 +422,8 @@ class TqWrapper:
 
     # ======== 批量接口（官方 *_batch） ========
 
-    def _batch(self, type_id: int, stock_list: list, timeout: int = 60000) -> dict:
+    def _batch(self, type_id: int, stock_list: list, timeout: int = 60000,
+               use_msg: bool = False) -> dict:
         """批量查询：Value 是按股票代码索引的字典。
 
         客户端支持"股票池业务分页"（``stock_batch_start_index`` /
@@ -431,11 +432,12 @@ class TqWrapper:
         """
         if not stock_list:
             return {"ErrorId": "-1", "Error": "stock_list is empty"}
+        call = self._rpc_msg if use_msg else self._rpc
         start = 0
         merged: dict = {}
         last: dict = {}
         while True:
-            page = self._rpc({
+            page = call({
                 "type": type_id,
                 "stock_list": list(stock_list),
                 "stock_batch_start_index": start,
@@ -443,7 +445,11 @@ class TqWrapper:
             last = page
             value = page.get("Value")
             if isinstance(value, dict):
-                merged.update(value)
+                for code, record in value.items():
+                    if isinstance(record, dict) and isinstance(merged.get(code), dict):
+                        merged[code].update(record)
+                    else:
+                        merged[code] = record
             if not page.get("StockBatchPaged") or not page.get("has_more_stock_batch"):
                 break
             try:
@@ -465,6 +471,98 @@ class TqWrapper:
 
     def get_more_info_batch(self, stock_list: list, timeout: int = 60000) -> dict:
         return self._batch(29, stock_list, timeout)
+
+    def get_kzz_info_batch(self, stock_list: list, timeout: int = 60000) -> dict:
+        """批量取可转债信息（官方 get_kzz_info_batch，type=30）。"""
+        return self._batch(30, stock_list, timeout)
+
+    def get_stock_mark(self, stock_list: list, timeout: int = 60000) -> dict:
+        """股票标记（官方 get_stock_mark，SetMsgToMain type=18）。"""
+        return self._batch(18, stock_list, timeout, use_msg=True)
+
+    # ======== 官方有、之前没暴露的接口 ========
+
+    def get_sector_list_ds(self, list_type: int = 0, timeout: int = 5000) -> dict:
+        """扩展市场板块代码列表（官方 get_sector_list_ds，market=110）。"""
+        return self._rpc({
+            "type": 5,
+            "market": 110,
+            "list_type": int(list_type),
+        }, timeout)
+
+    def get_pricevol(self, stock_list: list, timeout: int = 60000) -> dict:
+        """批量取价格与成交量（官方 get_pricevol，type=24）。"""
+        return self._rpc({
+            "type": 24,
+            "stock_list": list(stock_list or []),
+        }, timeout)
+
+    def get_zdt_data(self, stock_list: list, timeout: int = 60000) -> dict:
+        """批量取涨跌停数据（官方 get_zdt_data，type=26）。"""
+        return self._rpc({
+            "type": 26,
+            "stock_list": list(stock_list or []),
+        }, timeout)
+
+    def get_exday_data(self, stock_code: str, count: int = 1, timeout: int = 60000) -> dict:
+        """日线统计数据（官方 get_exday_data，type=25 request_type=1）。"""
+        return self._rpc({
+            "type": 25,
+            "request_type": 1,
+            "stock_code": stock_code,
+            "count": int(count),
+        }, timeout)
+
+    def get_exday_data_by_date(self, stock_code: str, start_date: str, end_date: str,
+                               timeout: int = 60000) -> dict:
+        """按日期区间取日线统计数据（官方 get_exday_data_by_date，type=25 request_type=2）。"""
+        return self._rpc({
+            "type": 25,
+            "stock_code": stock_code,
+            "request_type": 2,
+            "start_date": self._convert_time(start_date),
+            "end_date": self._convert_time(end_date),
+        }, timeout)
+
+    def get_mainwnd_info(self, timeout: int = 60000) -> dict:
+        """客户端主窗口信息（官方 get_mainwnd_info，type=31）。"""
+        return self._rpc({"type": 31}, timeout)
+
+    def set_mainwnd_gp(self, stock_code: str, timeout: int = 10000) -> dict:
+        """设置主窗口股票（官方 set_mainwnd_gp，SetMsgToMain type=19）。"""
+        return self._rpc_msg({"type": 19, "stock_code": stock_code}, timeout)
+
+    def send_file(self, file_path: str, timeout: int = 5000) -> dict:
+        """发送文件到客户端（官方 send_file，SetMsgToMain type=3）。"""
+        return self._rpc_msg({"type": 3, "file_path": file_path}, timeout)
+
+    def send_warn(self, stocks: list, time_list: list, price_list: list, close_list: list,
+                  volum_list: list, bs_flag_list: list, warn_type_list: list,
+                  reason_list: list, count: int = 1, timeout: int = 5000) -> dict:
+        """发送预警信息到客户端（官方 send_warn，SetMsgToMain type=4）。"""
+        return self._rpc_msg({
+            "type": 4,
+            "stock_list": list(stocks or []),
+            "time_list": [self._convert_time(t) for t in (time_list or [])],
+            "price_list": list(price_list or []),
+            "close_list": list(close_list or []),
+            "volum_list": list(volum_list or []),
+            "bs_flag_list": list(bs_flag_list or []),
+            "warn_type_list": list(warn_type_list or []),
+            "reason_list": list(reason_list or []),
+            "count": int(count),
+        }, timeout)
+
+    def send_bt_data(self, stock_code: str, time_list: list, data_list: list,
+                     count: int = 1, timeout: int = 5000) -> dict:
+        """发送回测数据到客户端（官方 send_bt_data，SetMsgToMain type=5）。"""
+        return self._rpc_msg({
+            "type": 5,
+            "stock_code": stock_code,
+            "time_list": [self._convert_time(t) for t in (time_list or [])],
+            "data_list": [list(row or []) for row in (data_list or [])],
+            "count": int(count),
+        }, timeout)
 
     # ======== 专业数据（GetProDataInStr，type 必须是整数） ========
 

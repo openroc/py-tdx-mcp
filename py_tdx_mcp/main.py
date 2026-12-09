@@ -880,17 +880,110 @@ async def route_tool_call(pool: PoolManager, name: str, args: dict) -> dict:
                                   args.get("endDate", ""))
 
     # get_market_snapshot_batch / get_stock_info_batch / get_more_info_batch
-    if name in ("get_market_snapshot_batch", "get_stock_info_batch", "get_more_info_batch"):
+    # / get_kzz_info_batch / get_stock_mark
+    if name in ("get_market_snapshot_batch", "get_stock_info_batch", "get_more_info_batch",
+                "get_kzz_info_batch", "get_stock_mark"):
         stock_list = list(args.get("stockList", []) or [])
         if not stock_list:
             return {"ErrorId": ERR_INVALID_PARAM, "Error": "stockList 不能为空"}
-        method = {
-            "get_market_snapshot_batch": "get_market_snapshot_batch",
-            "get_stock_info_batch": "get_stock_info_batch",
-            "get_more_info_batch": "get_more_info_batch",
-        }[name]
-        return _shape_batch(await pool.submit(method, stock_list),
+        return _shape_batch(await pool.submit(name, stock_list),
                             args.get("fieldList", []))
+
+    # get_sector_list_ds - 扩展市场板块代码列表
+    if name == "get_sector_list_ds":
+        try:
+            list_type = int(args.get("listType", 0))
+        except (TypeError, ValueError):
+            list_type = 0
+        return _unwrap(await pool.submit("get_sector_list_ds", list_type))
+
+    # get_pricevol - 批量取价格与成交量
+    if name == "get_pricevol":
+        stock_list = list(args.get("stockList", []) or [])
+        if not stock_list:
+            return {"ErrorId": ERR_INVALID_PARAM, "Error": "stockList 不能为空"}
+        return _unwrap(await pool.submit("get_pricevol", stock_list))
+
+    # get_zdt_data - 批量取涨跌停数据
+    if name == "get_zdt_data":
+        stock_list = list(args.get("stockList", []) or [])
+        if not stock_list:
+            return {"ErrorId": ERR_INVALID_PARAM, "Error": "stockList 不能为空"}
+        return _unwrap(await pool.submit("get_zdt_data", stock_list))
+
+    # get_exday_data - 日线统计数据
+    if name == "get_exday_data":
+        stock_code = args.get("stockCode", "")
+        if not stock_code:
+            return {"ErrorId": ERR_INVALID_PARAM, "Error": "stockCode 不能为空"}
+        try:
+            count = int(args.get("count", 1))
+        except (TypeError, ValueError):
+            count = 1
+        return _unwrap(await pool.submit("get_exday_data", stock_code, count))
+
+    # get_exday_data_by_date - 按日期区间取日线统计数据
+    if name == "get_exday_data_by_date":
+        stock_code = args.get("stockCode", "")
+        if not stock_code:
+            return {"ErrorId": ERR_INVALID_PARAM, "Error": "stockCode 不能为空"}
+        return _unwrap(await pool.submit("get_exday_data_by_date", stock_code,
+                                          args.get("startDate", ""),
+                                          args.get("endDate", "")))
+
+    # get_mainwnd_info - 客户端主窗口信息
+    if name == "get_mainwnd_info":
+        return _unwrap(await pool.submit("get_mainwnd_info"))
+
+    # set_mainwnd_gp - 设置主窗口股票
+    if name == "set_mainwnd_gp":
+        return _msg_to_error(await pool.submit("set_mainwnd_gp",
+                                               args.get("stockCode", "")))
+
+    # send_file - 发送文件到客户端
+    if name == "send_file":
+        file_path = args.get("filePath", "")
+        if not file_path:
+            return {"ErrorId": ERR_INVALID_PARAM, "Error": "filePath 不能为空"}
+        return _msg_to_error(await pool.submit("send_file", file_path))
+
+    # send_warn - 发送预警信息到客户端
+    if name == "send_warn":
+        stock_list = list(args.get("stockList", []) or [])
+        if not stock_list:
+            return {"ErrorId": ERR_INVALID_PARAM, "Error": "stockList 不能为空"}
+        try:
+            count = int(args.get("count", 1))
+        except (TypeError, ValueError):
+            count = 1
+        if count <= 0:
+            return {"ErrorId": ERR_INVALID_PARAM, "Error": "count 必须大于 0"}
+        return _msg_to_error(await pool.submit("send_warn", stock_list,
+                                               list(args.get("timeList", []) or []),
+                                               list(args.get("priceList", []) or []),
+                                               list(args.get("closeList", []) or []),
+                                               list(args.get("volumList", []) or []),
+                                               list(args.get("bsFlagList", []) or []),
+                                               list(args.get("warnTypeList", []) or []),
+                                               list(args.get("reasonList", []) or []),
+                                               count))
+
+    # send_bt_data - 发送回测数据到客户端
+    if name == "send_bt_data":
+        stock_code = args.get("stockCode", "")
+        if not stock_code:
+            return {"ErrorId": ERR_INVALID_PARAM, "Error": "stockCode 不能为空"}
+        try:
+            count = int(args.get("count", 1))
+        except (TypeError, ValueError):
+            count = 1
+        if count <= 0:
+            return {"ErrorId": ERR_INVALID_PARAM, "Error": "count 必须大于 0"}
+        data_list = args.get("dataList", []) or []
+        rows = [list(row or []) for row in data_list]
+        return _msg_to_error(await pool.submit("send_bt_data", stock_code,
+                                               list(args.get("timeList", []) or []),
+                                               rows, count))
 
     # formula_zb / formula_xg / formula_exp - 调用通达信公式
     # 公式数据设置状态保存在客户端连接里，而 worker 池是多连接的，
