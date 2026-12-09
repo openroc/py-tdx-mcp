@@ -12,7 +12,7 @@ from enum import Enum
 from pathlib import Path
 
 from .config import Config
-from .worker import TqWorker, Task
+from .worker import TQ_FATAL_EXIT_CODE, TqWorker, Task
 
 
 WATCHDOG_INTERVAL = 5          # 存活巡检间隔（秒）
@@ -610,17 +610,21 @@ class PoolManager:
             except Exception:
                 pass
             code = info.process.exitcode
+            # exitcode=20 是 worker 自己标的"TQ 会话失效"（上游 ErrorId=20），
+            # 与普通崩溃区分开，日志和在途任务的提示都写清楚。
+            fatal = code == TQ_FATAL_EXIT_CODE
+            why = "TQ 会话失效（上游 ErrorId=20）" if fatal else f"exitcode={code}"
             if age < SPAWN_GRACE:
                 self._consecutive_init_failures += 1
                 self.logger.error(
-                    "Worker-%d 启动后 %.1fs 内退出（exitcode=%s），判定为初始化失败（连续 %d 次）",
-                    wid, age, code, self._consecutive_init_failures,
+                    "Worker-%d 启动后 %.1fs 内退出（%s），判定为初始化失败（连续 %d 次）",
+                    wid, age, why, self._consecutive_init_failures,
                 )
             else:
                 self.logger.error(
-                    "Worker-%d 异常退出（exitcode=%s，已运行 %.0fs）", wid, code, age
+                    "Worker-%d 异常退出（%s，已运行 %.0fs）", wid, why, age
                 )
-            self._fail_tasks_of_worker(wid)
+            self._fail_tasks_of_worker(wid, why if fatal else "")
             self._close_queue(info.task_queue)
 
         if self._consecutive_init_failures >= MAX_CONSECUTIVE_INIT_FAILURES:
@@ -639,14 +643,19 @@ class PoolManager:
             self.logger.info("补充 worker: Worker-%d（当前 %d/%d）",
                              wid, len(self.workers), self.config.min_workers)
 
-    def _fail_tasks_of_worker(self, wid: int):
-        """worker 进程已死 → 立即让它在途的任务失败，而不是干等 30s 超时"""
+    def _fail_tasks_of_worker(self, wid: int, reason: str = ""):
+        """worker 进程已死 → 立即让它在途的任务失败，而不是干等 30s 超时
+
+        reason 非空时说明死因（如"TQ 会话失效（上游 ErrorId=20）"），
+        提示里带上原因，调用方能分清"会话失效"与"普通崩溃中断"。
+        """
+        detail = reason or "已退出"
         for tid, owner in list(self._pending_task_workers.items()):
             if owner != wid:
                 continue
             future = self._pending.get(tid)
             if future is not None and not future.done():
-                future.set_exception(Exception(f"Worker-{wid} 已退出，任务中断"))
+                future.set_exception(Exception(f"Worker-{wid} {detail}，任务中断"))
             self._pending_task_workers.pop(tid, None)
             self._pending.pop(tid, None)
 

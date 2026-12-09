@@ -100,6 +100,39 @@ def _parse(raw) -> dict:
     return data
 
 
+#: 上游 ErrorId=20 的特殊语义：TQ 会话失效。
+FATAL_ERROR_ID = "20"
+
+
+class TqFatalError(RuntimeError):
+    """上游返回 ErrorId=20：TQ 会话已失效，必须重建连接。
+
+    官方 ``tqcenter.py::_json_loads_with_errorid_guard`` 命中后 close() 连接并
+    ``SystemExit`` 终止整个程序。本服务是多 worker 常驻进程，整体自杀会连带
+    打断其它 worker 的在途请求，因此映射为"当前 worker 关闭连接并退出，
+    由池补一个新 worker"。
+    """
+
+    def __init__(self, message: str, error_id: str = FATAL_ERROR_ID):
+        super().__init__(message)
+        self.error_id = error_id
+        self.message = message
+
+
+def _check_fatal(data) -> None:
+    """命中上游 ErrorId=20 → 抛 TqFatalError（与官方同语义）。
+
+    官方在三个解析点拦截：首页、续页、分页合并后的业务数据
+    （``tqcenter.py`` 482/519/521）；初始化不走拦截器（884-900 原始 json.loads）。
+    """
+    if not isinstance(data, dict):
+        return
+    if str(data.get("ErrorId", "")) != FATAL_ERROR_ID:
+        return
+    err_msg = data.get("Error") or data.get("Msg") or "ErrorId=20"
+    raise TqFatalError(f"TQ接口返回ErrorId=20: {err_msg}")
+
+
 class TqWrapper:
     def __init__(self, dll_path: str, connection_path: str = "", conn_filename: str = ""):
         self.dll_path = dll_path
@@ -190,6 +223,8 @@ class TqWrapper:
         body["id"] = self._run_id
         result = func(self._run_id, _b(json.dumps(body, ensure_ascii=False)), timeout)
         data = _parse(result)
+        # 拦截点 1（官方 tqcenter.py:482）：首段应答
+        _check_fatal(data)
         if not isinstance(data, dict) or not data.get("TPythPaged"):
             return data
         token = data.get("page_token", "")
@@ -210,10 +245,14 @@ class TqWrapper:
             }
             result = func(self._run_id, _b(json.dumps(page_req, ensure_ascii=False)), timeout)
             data = _parse(result)
+            # 拦截点 2（官方 tqcenter.py:519）：续段应答
+            _check_fatal(data)
         try:
             merged = json.loads("".join(chunks))
         except Exception:
             return {"ErrorId": "-1", "Error": "分页数据拼接失败"}
+        # 拦截点 3（官方 tqcenter.py:521）：拼接后的业务应答
+        _check_fatal(merged)
         if isinstance(merged, dict):
             merged.setdefault("ErrorId", "0")
         return merged

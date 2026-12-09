@@ -358,6 +358,7 @@ HTTP POST /mcp
 | worker 初始化失败 | worker 退出，池自动补充；连续 3 次失败后停止自愈，转交健康检查重建池 |
 | worker 运行中崩溃 | 池立刻补位；在途任务返回"Worker-N 已退出，任务中断"，不挂死 |
 | TQ 连接失效 | 健康检查每 30s 探针，**连续 2 次**失败才重建池（单次抖动不打断业务） |
+| 上游返回 `ErrorId=20`（会话失效） | 对齐官方 `tqcenter.py`：本次调用回**保留 `ErrorId=20`** 的错误信封，该 worker 关连接并退出，池补一个新 worker（新的 `run_id`）；不整体自杀，不打断其它 worker 的在途请求 |
 | 重建池后 TQ 仍不可用 | 升级为**重启通达信客户端**，节流：≥10 分钟一次、≤3 次/小时 |
 | 客户端进程存活但服务已死 | 健康检查在池停摆时仍会重建池（不跳过） |
 | 通达信客户端刚启动 | 等待就绪 + 5s→20s 退避重试建池；建池完成前外部请求等待而非快速失败 |
@@ -383,7 +384,7 @@ HTTP POST /mcp
 ```bash
 # 全量单元 + 一致性用例
 python -m pytest tests -q
-# 262 passed, 11 skipped
+# 281 passed, 11 skipped
 
 # 只看逐接口一致性汇总表（需要服务在 3100 端口可用）
 python -m pytest tests/test_mcp_api_docs.py -q -s

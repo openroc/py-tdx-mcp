@@ -44,6 +44,7 @@ C 的归一化逻辑集中在 `main.py:_normalize_response` 与 `route_tool_call
 | 成功 | 直接返回数据 | `ErrorId:"0"` | `ErrorId:"0"`（批量类工具全部子请求失败时为 `"-7"` + `Errors`：`get_market_data`、`price_df`、专业数据族） |
 | 入参非法 | 抛异常 | 抛异常 → `ErrorId:"-1"` | **统一 `ErrorId:"-5"`**：必填参数缺失（按 `tools/list` 的 schema 判定）、周期/复权/市场代码非法、整数参数转不了（见 §1.5） |
 | DLL 空指针 | — | `ErrorId:"-1"` + `Error` | `_parse()` 兜底为 `{"ErrorId":"-1","Error":"Invalid: ..."}` |
+| TQ 会话失效（上游 `ErrorId=20`） | — | — | **原样保留 `ErrorId:"20"`** + `Error`（对齐官方 `tqcenter.py`：命中即关连接；本地映射为"该 worker 退出、池补新 worker"，见 §5 第 37 条） |
 
 ### 1.5 协议层（JSON-RPC）的错误码
 
@@ -304,6 +305,7 @@ C 的 `main.py` 里只有 4 个工具走了 `_normalize_response`（`get_stock_l
 | 34 | 三处裸 `except:`（`_parse` / `_cleanup_conn_file` / `health_check`）会连 `KeyboardInterrupt`、`SystemExit` 一起吞掉 | 改为精确捕获（`ValueError, TypeError` / `OSError` / `Exception`） |
 | 35 | 结果/日志/初始化上报的收取用 `run_in_executor(mp_queue.get)`：阻塞的 get **一直占着默认线程池的线程**（每 0.5s 换一次），`process.join()`、监控的 PowerShell 调用都得排在后面；核数少时线程池容易被占满，每个结果还要多一次"executor → 事件循环"往返 | 新增 `QueueBridge`：**常驻读线程**（专用守护线程阻塞在 `mp.Queue.get`）+ `asyncio.Queue` 桥接（`call_soon_threadsafe` 投递），事件循环侧直接 await；池停止时读线程一并退出，不留悬挂线程 |
 | 36 | 批量分页没对齐官方 `ErrorId=19`（"数据过大，无法完全返回"）语义：遇 19 仍继续翻页，且最终 ErrorId 取自最后一页 → 数据被截断却被报成"成功" | `_batch` 命中 19 即停止翻页并保留 `ErrorId=19`；`_shape_batch` 对 19 仍按成功形状把已取到的部分放进 `Data`，并附"返回结果不完整"说明 |
+| 37 | 上游 `ErrorId=20`（TQ 会话失效）没有专门语义：当成普通错误应答返回，而连接其实已经死了（下一个请求必然再错），调用方也看不出是"会话失效" | 对齐官方 `tqcenter.py::_json_loads_with_errorid_guard`：`_call()` 的三处解析点（首段 / 续段 / 分页合并，官方 482/519/521）命中 `ErrorId=20` 即抛 `TqFatalError`；worker 捕获后回**保留 `ErrorId=20`** 的错误信封 → 关闭 TQ 连接 → 以退出码 `TQ_FATAL_EXIT_CODE` 退出，池补一个新 worker（新的 `run_id`）。初始化**不走**拦截器（官方 884-900 用原始 `json.loads`） |
 
 ### 实测验证（真实 DLL：`S:\win-apps\new_tdx_mock\PYPlugins\TPythClient.dll`）
 

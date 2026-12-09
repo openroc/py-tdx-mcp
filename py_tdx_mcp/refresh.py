@@ -14,7 +14,7 @@ import multiprocessing as mp
 import os
 import time
 
-from .tq.wrapper import TqWrapper
+from .tq.wrapper import FATAL_ERROR_ID, TqFatalError, TqWrapper
 
 #: 子进程里的 DLL 调用超时（毫秒）
 REFRESH_TIMEOUT = 6000
@@ -46,6 +46,10 @@ def _refresh_child(dll_path: str, conn_dir: str, conn_file: str, timeout: int, q
                 break
             time.sleep(1)
         q.put(w.refresh_cache(market=market, force=force, timeout=timeout))
+    except TqFatalError as e:
+        # 上游 ErrorId=20：会话失效。按"上游 ErrorId 原样保留"的规矩，
+        # 这里不能吞成通用的 -1。
+        q.put({"ErrorId": FATAL_ERROR_ID, "Error": f"刷新缓存失败：{e}"})
     except Exception as e:
         q.put({"ErrorId": "-1", "Error": f"刷新缓存失败：{e}"})
     finally:

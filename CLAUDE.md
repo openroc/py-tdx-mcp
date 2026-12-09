@@ -96,6 +96,12 @@ HTTP POST /mcp → handle_mcp() → route_tool_call()
   官方参考实现：`S:\win-apps\new_tdx_mock\PYPlugins\user\tqcenter.py`（type 映射见 `docs/mcp-api/COMPARISON.md` §8）。
 - **分钟线取不到数据 = 客户端没有 L2 权限**：新版 DLL 对小于日线的周期返回
   `ErrorId=5 客户端没有L2权限…`（旧版 DLL 直接让 worker 0xC0000005 崩溃）。日线及以上正常。
+- **上游 `ErrorId=20` = TQ 会话失效**（2026-12-09 起对齐官方 `tqcenter.py`）：
+  官方 `_json_loads_with_errorid_guard` 在三处解析点（首段/续段/分页合并，461-521 行）命中
+  `ErrorId=20` 即 `close()` + `SystemExit` 终止整个程序；本地**不整体自杀**（会连带打断其它
+  worker 的在途请求），映射为"该 worker 关闭连接并退出（退出码 `TQ_FATAL_EXIT_CODE`），池补一个新
+  worker（新的 run_id）"。在途任务回**保留 `ErrorId=20`** 的错误信封（不吞成通用错误）。
+  拦截点放在 `tq/wrapper.py::_call()`；`initialize()` **不查**（对齐官方绕过拦截器）。
 - **入参按上游文档校验**（`main.py`，统一 `ErrorId:"-5"`）：`get_stock_list.market` 必须是数字市场代码
   （非数字时 DLL 不报错，只会静默返回固定 9 条列表）；`get_market_data.dividendType` 只允许
   `none/front/back`（非法值不再静默回落成 `0`；**新版 DLL 按字符串解析复权类型**，路由层直接透传字符串）；

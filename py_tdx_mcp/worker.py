@@ -7,7 +7,12 @@ import time
 from dataclasses import dataclass
 from typing import Any
 
-from .tq.wrapper import TqWrapper
+from .tq.wrapper import FATAL_ERROR_ID, TqFatalError, TqWrapper
+
+
+#: worker 因上游 ErrorId=20（会话失效）退出时使用的退出码。
+#: 父进程据此区分"TQ 会话失效"与普通崩溃，给在途任务更准确的提示。
+TQ_FATAL_EXIT_CODE = 20
 
 
 @dataclass
@@ -127,6 +132,7 @@ class TqWorker(mp.Process):
             self._report_init(False, "预热失败（5 次尝试均未取到数据）")
             return
 
+        fatal = False
         while True:
             try:
                 task = self.task_queue.get(timeout=1)
@@ -144,6 +150,19 @@ class TqWorker(mp.Process):
                 data = self._call_method(task.method, task.args, task.kwargs)
                 self.result_queue.put(Result(id=task.id, worker_id=self.worker_id, success=True, data=data))
                 logger.debug("Worker-%d 完成: %s (task=%d)", self.worker_id, task.method, task.id)
+            except TqFatalError as e:
+                # 官方语义（tqcenter.py::_json_loads_with_errorid_guard）：ErrorId=20
+                # 表示 TQ 会话已失效，官方直接 close() + SystemExit 终止整个程序。
+                # 本服务不能让整体自杀（会连带打断其它 worker 的在途请求），
+                # 改为：本次调用回一个保留 ErrorId=20 的错误信封 → 关闭连接 →
+                # 退出本 worker，由池补一个新 worker（新的 run_id）。
+                logger.error("Worker-%d 命中上游 ErrorId=20（会话失效）: %s", self.worker_id, e)
+                self.result_queue.put(Result(
+                    id=task.id, worker_id=self.worker_id, success=True,
+                    data={"ErrorId": FATAL_ERROR_ID, "Error": str(e)},
+                ))
+                fatal = True
+                break
             except KeyboardInterrupt:
                 raise
             except SystemExit:
@@ -161,6 +180,10 @@ class TqWorker(mp.Process):
                 raise
             except Exception as e:
                 logger.warning("Worker-%d close error (ignored): %s", self.worker_id, e)
+
+        if fatal:
+            # 用退出码告诉父进程：这是"TQ 会话失效"，不是普通崩溃
+            raise SystemExit(TQ_FATAL_EXIT_CODE)
 
     def _call_method(self, method: str, args: tuple, kwargs: dict) -> Any:
         if self.tq is None:
