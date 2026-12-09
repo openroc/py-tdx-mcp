@@ -120,13 +120,13 @@ scripts\start_tdx_mcp.cmd
 
 ```bash
 curl http://localhost:3100/health
-# {"status":"ok","version":"1.0.6","workers":2,"alive_workers":2,"running":true}
+# {"status":"ok","version":"1.1.0","workers":2,"alive_workers":2,"running":true}
 ```
 
 `/health` 带版本号，**服务没起来时**用命令行查：
 
 ```bash
-tdx-mcp --version          # → tdx-mcp 1.0.6（exit code 0，不碰 DLL、不建池）
+tdx-mcp --version          # → tdx-mcp 1.1.0（exit code 0，不碰 DLL、不建池）
 tdx-mcp.exe --version      # 冻结版同样支持
 ```
 
@@ -419,7 +419,7 @@ python H:\code\node-tdx-mcp\src\bin\mcp-test-all.py --host localhost --port 3100
 python -m pip install build twine
 python -m build            # 产出 dist/*.whl 与 dist/*.tar.gz
 twine check dist/*
-pip install dist/py_tdx_mcp-1.0.7-py3-none-any.whl
+pip install dist/py_tdx_mcp-1.1.0-py3-none-any.whl
 tdx-mcp --help             # 控制台入口
 
 # 2) 单文件 exe（给没装 Python 的同事用）
