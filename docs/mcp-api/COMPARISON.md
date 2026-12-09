@@ -41,7 +41,7 @@ C 的归一化逻辑集中在 `main.py:_normalize_response` 与 `route_tool_call
 
 | 场景 | A 文档 | B Node | C 本地 |
 |------|--------|--------|--------|
-| 成功 | 直接返回数据 | `ErrorId:"0"` | `ErrorId:"0"`（`get_market_data` 全部子请求失败时为 `"-7"` + `Errors`） |
+| 成功 | 直接返回数据 | `ErrorId:"0"` | `ErrorId:"0"`（批量类工具全部子请求失败时为 `"-7"` + `Errors`：`get_market_data`、`price_df`、专业数据族） |
 | 入参非法 | 抛异常 | 抛异常 → `ErrorId:"-1"` | 周期非法 → `ErrorId:"-5"`；其余多为**静默兜底**（见 §5） |
 | DLL 空指针 | — | `ErrorId:"-1"` + `Error` | `_parse()` 兜底为 `{"ErrorId":"-1","Error":"Invalid: ..."}` |
 
@@ -212,19 +212,19 @@ C 的 `main.py` 里只有 4 个工具走了 `_normalize_response`（`get_stock_l
 |------|-------------|-------------|-------------|------|
 | `get_market_data` | `Dict{字段: {代码: [值]}}`（DataFrame 展开） | `{ErrorId:"0", Data:{代码: 原始dict}, Errors?}` | `{ErrorId:"0", Data:{代码: 原始dict}, Errors?}` | C 与 B 一致，但**与 A 文档结构方向相反**：A 是"字段优先、代码在内层"，C 是"代码优先、字段在内层"（见 §3.6）。C 已补上 B 的 `Errors` 字段与"全部失败返回 `ErrorId:"-7"`"逻辑 |
 | `get_market_snapshot` | 扁平 dict（`LastClose`/`Now`/`Buyp`…，示例中混有 `ErrorId`） | `{ErrorId:"0", Data: 快照dict}` | `{ErrorId:"0", Data: 快照dict}` | C 与 B 一致；A 文档示例把 `ErrorId` 混在业务字段里，C 会把它提到顶层 |
-| `get_market_updown_count` | （文档无） | `{ErrorId:"0", Data:{Shanghai:{upHome,downHome}, Shenzhen:…, Beijing:…, Total:{…}}}` | `{ErrorId:"0", Data:{Shanghai:…, Shenzhen:…, Beijing:…, Total:{…}}}` | ✅ 已与 B 对齐（补上 `Data` 包装） |
+| `get_market_updown_count` | （文档无） | `{ErrorId:"0", Data:{Shanghai:{upHome,downHome}, Shenzhen:…, Beijing:…, Total:{…}}}` | `{ErrorId:"0", Data:{Shanghai:…, Shenzhen:…, Beijing:…, Total:{…}}}` | ✅ 已与 B 对齐（补上 `Data` 包装）；**失败不再折算成 0**：某个指数取不到时写进 `Errors`，三个全失败返回 `ErrorId:"-1"` |
 | `get_stock_list` | `List[str]` 或 `[{Code,Name}]` | `{ErrorId:"0", Data:[…]}` | `{ErrorId:"0", Data:[…]}` | 一致 |
 | `get_trading_calendar` / `get_trading_dates` | `List[str]` | `{ErrorId:"0", Data:[…]}` | `{ErrorId:"0", Data:[…]}` | 一致 |
 | `get_divid_factors` | `pd.DataFrame`（列 `Type/Bonus/AllotPrice/ShareBonus/Allotment`，索引 `Date`） | 原始 dict（`ErrorId` + `Value`） | 原始 dict（`ErrorId` + `Value`） | C 与 B 一致，但与 A 文档的 DataFrame 描述不同（**列名 `AllotPrice` vs B 描述里的 `AlloPrice`**，上游两处本身也不一致） |
-| `price_df` | （文档无） | `{dates:[…], data:{…}}` | `{ErrorId:"0", Data:{dates:[…], data:{代码: 原始dict}}}` | ✅ 已实现：`dates` 从各股票原始结果的 `Date` 字段去重提取（实测 23 条）；`data` 结构与 B 一致（代码 → 原始 dict）。⚠️ B 的实现按 `data[stock].Value` 取日期，在该 DLL 上恒为空数组 |
-| `get_sector_list` | `List[str]` / `[{Code,Name}]` | `{ErrorId:"0", Data:[…]}` | `{ErrorId:"0", Data:[…]}`（`wrapper` 内部已构造） | 一致；注意本地 `wrapper` 只在 `list_type==0` 时做 `.1→.SH` 后缀转换，与 B 一致 |
+| `price_df` | （文档无） | `{dates:[…], data:{…}}` | `{ErrorId:"0", Data:{dates:[…], data:{代码: 原始dict}}}` | ✅ 已实现：`dates` 从各股票原始结果的 `Date` 字段去重提取（实测 23 条）；`data` 结构与 B 一致（代码 → 原始 dict）。⚠️ B 的实现按 `data[stock].Value` 取日期，在该 DLL 上恒为空数组。**失败不再被吞**：部分失败附 `Errors`，全部失败返回 `ErrorId:"-7"` |
+| `get_sector_list` | `List[str]` / `[{Code,Name}]` | `{ErrorId:"0", Data:[…]}` | `{ErrorId:"0", Data:[…]}`（`wrapper` 内部已构造） | 一致；注意本地 `wrapper` 只在 `list_type==0` 时做 `.1→.SH` 后缀转换，与 B 一致。**DLL 报错不再伪装成空列表**（之前恒返回 `ErrorId:"0"` + `Data:[]`，客户端掉线会被读成"今天没有板块"） |
 | `get_stock_list_in_sector` | `List[str]` / `[{Code,Name}]` | `{ErrorId:"0", Data:[…]}`；`listType=0` 时把 `.1/.0/.2` 转成 `.SH/.SZ/.BJ` | `{ErrorId:"0", Data:[…]}`；`listType=0` 时已做同样的后缀转换 | ✅ 已与 B 对齐 |
 | `get_stock_info` | 扁平 dict（`Name`/`Unit`/…） | `{ErrorId, Data: result.Value}` | `{ErrorId:"0", Data: result.Value}` | ✅ 已与 B 对齐（`Value` 层被提到 `Data`） |
 | `get_more_info` | 扁平 dict（90+ 字段） | 原始 dict | 原始 dict | 与 B 一致，与 A 的扁平示例有层级差 |
-| `get_financial_data` | `Dict{代码: {字段: [值…], announce_time:[…], tag_time:[…]}}` | `{ErrorId:"0", Data:{代码:{字段:值}}}` | `{ErrorId:"0", Data:{代码:{字段:值}}}` | C 与 B 一致；**A 文档中的 `announce_time`/`tag_time` 两列本地不会返回**（B 也不返回） |
-| `get_financial_data_by_date` | `Dict{代码: {字段: 标量}}` | `{ErrorId:"0", Data:{代码:{字段:值}}}` | 同左 | 一致 |
-| `get_gpjy_value` / `get_bkjy_value` | `Dict{代码: {字段: [{Date, Value}]}}` | `{ErrorId:"0", Data:{代码:{字段:值}}}` | 同左 | C 与 B 一致；A 文档的 `[{Date,Value}]` 包装层级与实际不同 |
-| `get_gpjy_value_by_date` / `get_bkjy_value_by_date` | `Dict{代码: {字段: [值, 值]}}` | `{ErrorId:"0", Data:{代码:{字段:值}}}` | 同左 | 一致 |
+| `get_financial_data` | `Dict{代码: {字段: [值…], announce_time:[…], tag_time:[…]}}` | `{ErrorId:"0", Data:{代码:{字段:值}}}` | `{ErrorId:"0", Data:{代码:{字段:值}}}` | C 与 B 一致；**A 文档中的 `announce_time`/`tag_time` 两列本地不会返回**（B 也不返回）。**失败不再静默丢弃**：部分失败附 `Errors`，全部失败返回 `ErrorId:"-7"` |
+| `get_financial_data_by_date` | `Dict{代码: {字段: 标量}}` | `{ErrorId:"0", Data:{代码:{字段:值}}}` | 同左 | 一致（错误语义同 `get_financial_data`） |
+| `get_gpjy_value` / `get_bkjy_value` | `Dict{代码: {字段: [{Date, Value}]}}` | `{ErrorId:"0", Data:{代码:{字段:值}}}` | 同左 | C 与 B 一致；A 文档的 `[{Date,Value}]` 包装层级与实际不同（错误语义同 `get_financial_data`） |
+| `get_gpjy_value_by_date` / `get_bkjy_value_by_date` | `Dict{代码: {字段: [值, 值]}}` | `{ErrorId:"0", Data:{代码:{字段:值}}}` | 同左 | 一致（错误语义同 `get_financial_data`） |
 | `get_scjy_value` / `get_scjy_value_by_date` | `{字段: [{Date, Value}]}`（**顶层直接是字段**，无代码层） | 原始 dict（去掉 `run_id`，`Value = Value \|\| Data`） | 原始 dict（已去掉 `run_id`） | ✅ 与 B 对齐；注意该族**没有 `Data` 层**（顶层即 `Value` 内容），与 A 文档"顶层即字段"的直觉一致但信封不同 |
 | `get_gp_one_data` | `Dict{代码: {GO1:'…'}}` | `{ErrorId:"0", Data:{代码:{…}}}` | 同左 | 一致 |
 | `get_ipo_info` | `List[Dict]`（`SGCode`/`SGDate`/…） | 原始 dict | 原始 dict | 与 B 一致；A 文档的列表在两侧都被包在 `Value` 里 |
@@ -266,6 +266,12 @@ C 的 `main.py` 里只有 4 个工具走了 `_normalize_response`（`get_stock_l
 | 12 | `get_market_data` 的 `fillData` 静默失效 | schema 补充说明（2026-12-09 起按传入值**真正透传**给客户端，客户端接受该键） |
 | 13 | `get_scjy_value(_by_date)` 返回里残留 `run_id` | 新增 `_strip_run_id()`（与 B 一致） |
 | 14 | `_filter_fields` / `_extract_dates` 按错误的"记录数组"结构实现 | 依据实测（K 线为**平铺字段字典**）重写，三种形态均兼容，见 §3.6 |
+| 15 | **专业数据族**（`get_financial_data` / `get_gpjy_value` / `get_bkjy_value` / `get_gp_one_data` 等）把每只股票的失败静默丢弃，且恒返回 `ErrorId:"0"` | `tq/wrapper.py` 的 `_prodata_multi()` 改为返回 `(成功, 失败明细)`，上层按"全失败 → `ErrorId:"-7"` + `Errors`；部分失败 → `ErrorId:"0"` + `Errors`"出信封（与 `get_market_data` 一致） |
+| 16 | `price_df` 静默丢弃失败项，返回"成功 + 空数据" | 路由层照 `get_market_data` 的双桶模式补 `Errors`；全部失败返回 `ErrorId:"-7"` |
+| 17 | `get_market_updown_count` 把池故障 / DLL 报错折算成 0（"今天没人上涨"） | 路由层逐个指数检查 `ErrorId` 与 `UpHome/DownHome`，失败写进 `Errors`；三个全失败返回 `ErrorId:"-1"` |
+| 18 | `get_sector_list` 恒返回 `ErrorId:"0"` + 空列表（DLL 报错被伪装成"今天没有板块"） | `tq/wrapper.py` 保留 DLL 的 `ErrorId`/`Error`；路由改走 `_normalize_response` |
+| 19 | `_normalize_response` / `_unwrap` 按类型判断 `ErrorId`（非字符串一律当成功），整数 `ErrorId=5` 会被判成成功 | 改为 `str(ErrorId)` 比较：`None`/空串视为成功，其余非 `"0"` 一律按错误透出 |
+| 20 | K 线接口把单只股票的失败放在 DLL 返回的 `Error` 字典里、顶层 `ErrorId` 仍是 `"0"`，上层读成"成功但没有数据" | `tq/wrapper.py` 的 `get_market_data()` 挑出该 `Error` 字典，返回 `ErrorId:"2"` + 错误原文 |
 
 ### 实测验证（真实 DLL：`S:\win-apps\new_tdx_mock\PYPlugins\TPythClient.dll`）
 

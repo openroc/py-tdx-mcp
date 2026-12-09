@@ -311,8 +311,17 @@ class TqWrapper:
         if fill_data is not None:
             payload["fill_data"] = bool(fill_data)
         data = self._rpc(payload, timeout)
-        if data.get("ErrorId") != "0":
+        # 用 str() 比较：ErrorId 可能是整数（ErrorId=2），按类型/字符串直接比
+        # 会把整数 0 当成错误，把成功的调用误报成失败。
+        if str(data.get("ErrorId", "0")) != "0":
             return data
+        # 单只股票的失败被 DLL 放在 Error 字典里，顶层 ErrorId 仍是 "0"
+        # （实测非法代码 → {"ErrorId":"0","Value":null,"Error":{"BADCODE1":"stock_code error:..."}}）。
+        # 不挑出来的话，上层会把它当成"成功但没有数据"。
+        stock_error = data.get("Error")
+        if isinstance(stock_error, dict) and stock_error:
+            msgs = "; ".join(f"{k}: {v}" for k, v in stock_error.items())
+            return {"ErrorId": "2", "Error": msgs}
         # Value 是按股票代码索引的字典，取出本次请求那只股票的字段表
         value = data.get("Value")
         if isinstance(value, dict):
@@ -350,6 +359,11 @@ class TqWrapper:
         # 文档（get_sector_list.md）：本接口相当于 get_stock_list('10')，
         # 即"A股全部板块代码列表"，而不是客户端的自建板块列表。
         r = self._rpc({"type": 5, "market": 10, "list_type": list_type}, 5000)
+        error_id = r.get("ErrorId")
+        if error_id is not None and str(error_id) != "0":
+            # DLL 报错（如客户端断开、无 L2 权限）必须原样透出：
+            # 之前这里恒定返回 ErrorId:"0" + 空列表，会把故障伪装成"今天没有板块"。
+            return {"ErrorId": str(error_id), "Error": r.get("Error", "")}
         sectors = r.get("Value", r.get("Data", []))
         if not isinstance(sectors, list):
             return {"ErrorId": "0", "Data": []}
@@ -566,16 +580,44 @@ class TqWrapper:
 
     # ======== 专业数据（GetProDataInStr，type 必须是整数） ========
 
-    def _prodata_multi(self, json_template: dict, stock_list: list, timeout: int = 10000) -> dict:
+    def _prodata_multi(self, json_template: dict, stock_list: list, timeout: int = 10000):
+        """逐只取专业数据，返回 ``(成功结果, 失败明细)``。
+
+        失败**不再静默丢弃**：每只股票单独记下 ErrorId/Error，交给上层判断
+        是"部分成功"还是"全部失败"（CLAUDE.md：Errors are never masked）。
+        之前失败的那只直接从结果里消失，上层还恒定返回 ``ErrorId:"0"``，
+        调用方无法区分"没数据"和"客户端挂了/代码非法"。
+        """
         results = {}
+        errors = {}
         for code in stock_list:
             payload = dict(json_template)
             payload["code"] = code
             r = self._rpc_pro(payload, timeout)
+            error_id = r.get("ErrorId")
+            if error_id is not None and str(error_id) != "0":
+                errors[code] = r.get("Error") or f"ErrorId={error_id}"
+                continue
             val = r.get("Value", r.get("Data"))
-            if val is not None:
-                results[code] = val
-        return results
+            results[code] = val if val is not None else {}
+        return results, errors
+
+    def _prodata_envelope(self, json_template: dict, stock_list: list, timeout: int = 10000) -> dict:
+        """专业数据族的统一信封。
+
+        - 全部成功：``{"ErrorId":"0","Data":{...}}``
+        - 部分失败：``{"ErrorId":"0","Data":{...},"Errors":{代码: 原因}}``
+        - 全部失败：``{"ErrorId":"-7","Error":"...","Errors":{...}}``
+          （与 ``get_market_data`` 的既有约定一致，见 COMPARISON.md §3.6）
+        """
+        results, errors = self._prodata_multi(json_template, stock_list, timeout)
+        out = {"ErrorId": "0", "Data": results}
+        if errors:
+            out["Errors"] = errors
+            if not results:
+                out["ErrorId"] = "-7"
+                out["Error"] = "所有股票专业数据获取失败"
+        return out
 
     def get_financial_data(self, stock_list: list, field_list: list, start_time: str, end_time: str,
                            report_type: str = "report_time", timeout: int = 10000) -> dict:
@@ -587,15 +629,13 @@ class TqWrapper:
         tmpl = {"type": 1, "table_list": field_list,
                 "start_time": self._convert_time(start_time),
                 "end_time": self._convert_time(end_time), "report_type": report_type}
-        results = self._prodata_multi(tmpl, stock_list, timeout)
-        return {"ErrorId": "0", "Data": results}
+        return self._prodata_envelope(tmpl, stock_list, timeout)
 
     def get_financial_data_by_date(self, stock_list: list, field_list: list, year: int, mmdd: int, timeout: int = 10000) -> dict:
         if not stock_list:
             return {"ErrorId": "-1", "Error": "stock_list is empty"}
         tmpl = {"type": 2, "table_list": field_list, "year": int(year), "mmdd": int(mmdd)}
-        results = self._prodata_multi(tmpl, stock_list, timeout)
-        return {"ErrorId": "0", "Data": results}
+        return self._prodata_envelope(tmpl, stock_list, timeout)
 
     def get_gpjy_value(self, stock_list: list, field_list: list, start_time: str, end_time: str, timeout: int = 10000) -> dict:
         if not stock_list:
@@ -603,15 +643,13 @@ class TqWrapper:
         tmpl = {"type": 3, "table_list": field_list,
                 "start_time": self._convert_time(start_time),
                 "end_time": self._convert_time(end_time)}
-        results = self._prodata_multi(tmpl, stock_list, timeout)
-        return {"ErrorId": "0", "Data": results}
+        return self._prodata_envelope(tmpl, stock_list, timeout)
 
     def get_gpjy_value_by_date(self, stock_list: list, field_list: list, year: int = 0, mmdd: int = 0, timeout: int = 10000) -> dict:
         if not stock_list:
             return {"ErrorId": "-1", "Error": "stock_list is empty"}
         tmpl = {"type": 4, "table_list": field_list, "year": int(year), "mmdd": int(mmdd)}
-        results = self._prodata_multi(tmpl, stock_list, timeout)
-        return {"ErrorId": "0", "Data": results}
+        return self._prodata_envelope(tmpl, stock_list, timeout)
 
     def get_bkjy_value(self, stock_list: list, field_list: list, start_time: str, end_time: str, timeout: int = 10000) -> dict:
         if not stock_list:
@@ -619,15 +657,13 @@ class TqWrapper:
         tmpl = {"type": 5, "table_list": field_list,
                 "start_time": self._convert_time(start_time),
                 "end_time": self._convert_time(end_time)}
-        results = self._prodata_multi(tmpl, stock_list, timeout)
-        return {"ErrorId": "0", "Data": results}
+        return self._prodata_envelope(tmpl, stock_list, timeout)
 
     def get_bkjy_value_by_date(self, stock_list: list, field_list: list, year: int = 0, mmdd: int = 0, timeout: int = 10000) -> dict:
         if not stock_list:
             return {"ErrorId": "-1", "Error": "stock_list is empty"}
         tmpl = {"type": 6, "table_list": field_list, "year": int(year), "mmdd": int(mmdd)}
-        results = self._prodata_multi(tmpl, stock_list, timeout)
-        return {"ErrorId": "0", "Data": results}
+        return self._prodata_envelope(tmpl, stock_list, timeout)
 
     def get_scjy_value(self, field_list: list, start_time: str, end_time: str, timeout: int = 10000) -> dict:
         return self._rpc_pro({
@@ -651,8 +687,7 @@ class TqWrapper:
         if not stock_list:
             return {"ErrorId": "-1", "Error": "stock_list is empty"}
         tmpl = {"type": 9, "table_list": field_list}
-        results = self._prodata_multi(tmpl, stock_list, timeout)
-        return {"ErrorId": "0", "Data": results}
+        return self._prodata_envelope(tmpl, stock_list, timeout)
 
     # ======== 客户端交互 ========
 

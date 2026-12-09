@@ -209,12 +209,15 @@ def _normalize_response(name: str, result: dict) -> dict:
     if not isinstance(result, dict):
         return {"ErrorId": "0", "Data": result}
     error_id = result.get("ErrorId")
-    if not isinstance(error_id, str) or not error_id:
+    if error_id is None or error_id == "":
+        # DLL 少数接口不带 ErrorId（直接返回业务字段）→ 视为成功
         return {"ErrorId": "0", "Data": result}
-    if error_id != "0":
+    if str(error_id) != "0":
         # 工具层错误必须原样保留（与 Node 的 toUnified 一致）：
-        # 否则"DLL 未连接"这类故障会被伪装成"成功但数据为空"
-        return {"ErrorId": error_id, "Data": result.get("Data"), "Error": result.get("Error", "")}
+        # 否则"DLL 未连接"这类故障会被伪装成"成功但数据为空"。
+        # 用 str() 比较：ErrorId 可能是整数（ErrorId=5），
+        # 按类型判断（非 str 就当成功）会把非 0 错误判成成功。
+        return {"ErrorId": str(error_id), "Data": result.get("Data"), "Error": result.get("Error", "")}
 
     if name in ("get_stock_list", "get_stock_list_in_sector", "get_sector_list"):
         return {"ErrorId": "0", "Data": result.get("Value", result.get("Data", []))}
@@ -230,10 +233,10 @@ def _unwrap(result) -> dict:
     if not isinstance(result, dict):
         return {"ErrorId": "0", "Data": result}
     error_id = result.get("ErrorId")
-    if not isinstance(error_id, str) or not error_id:
+    if error_id is None or error_id == "":
         return {"ErrorId": "0", "Data": result}
-    if error_id != "0":
-        return {"ErrorId": error_id, "Data": result.get("Data"), "Error": result.get("Error", "")}
+    if str(error_id) != "0":
+        return {"ErrorId": str(error_id), "Data": result.get("Data"), "Error": result.get("Error", "")}
     data = result.get("Value")
     if data is None:
         data = result.get("Data")
@@ -638,23 +641,37 @@ async def route_tool_call(pool: PoolManager, name: str, args: dict) -> dict:
     if name == "get_market_updown_count":
         indices = ["000001.SH", "399001.SZ", "899050.BJ"]
         labels = ["Shanghai", "Shenzhen", "Beijing"]
-        snaps = []
-        for code in indices:
-            r = await pool.submit("get_market_snapshot", code, [])
-            # pool.submit returns raw TQ dict directly: {'ItemNum': '4672', 'UpHome': '972', ...}
-            snaps.append(r if isinstance(r, dict) else {})
         data = {}
+        errors = {}
         total_up = 0
         total_down = 0
-        for i, label in enumerate(labels):
-            snap = snaps[i]
-            up = int(snap.get("UpHome", 0) or 0)
-            down = int(snap.get("DownHome", 0) or 0)
+        for code, label in zip(indices, labels):
+            r = await pool.submit("get_market_snapshot", code, [])
+            # pool.submit returns raw TQ dict directly: {'ErrorId': '0', 'ItemNum': '4672', 'UpHome': '972', ...}
+            if not isinstance(r, dict):
+                errors[label] = "无响应"
+                continue
+            error_id = r.get("ErrorId")
+            if error_id is not None and str(error_id) != "0":
+                # 池未运行 / 任务超时 / DLL 报错都不能折算成 0：
+                # 否则"客户端挂了"会被调用方读成"今天没有人上涨"。
+                errors[label] = r.get("Error") or f"ErrorId={error_id}"
+                continue
+            if "UpHome" not in r or "DownHome" not in r:
+                errors[label] = "返回缺少 UpHome/DownHome"
+                continue
+            up = int(r.get("UpHome", 0) or 0)
+            down = int(r.get("DownHome", 0) or 0)
             data[label] = {"upHome": up, "downHome": down}
             total_up += up
             total_down += down
+        if not data:
+            return {"ErrorId": "-1", "Error": "涨跌家数获取失败", "Errors": errors}
         data["Total"] = {"upHome": total_up, "downHome": total_down}
-        return {"ErrorId": "0", "Data": data}
+        out = {"ErrorId": "0", "Data": data}
+        if errors:
+            out["Errors"] = errors
+        return out
 
     # get_stock_list
     # 文档的 market 是数字市场代码（0/1/5/6/.../103，见 get_stock_list.md）：
@@ -704,6 +721,7 @@ async def route_tool_call(pool: PoolManager, name: str, args: dict) -> dict:
     if name == "price_df":
         stock_list = args.get("stockList", [])
         results = {}
+        errors = {}
         for code in stock_list:
             r = await pool.submit("get_market_data", code,
                                   args.get("startTime", ""),
@@ -712,11 +730,20 @@ async def route_tool_call(pool: PoolManager, name: str, args: dict) -> dict:
                                   "none")  # dividend_type=none，与 Node 的默认一致
             if isinstance(r, dict) and r.get("ErrorId") == "0":
                 results[code] = r
-        return {"ErrorId": "0", "Data": {"dates": _extract_dates(results), "data": results}}
+            else:
+                errors[code] = (r.get("Error") if isinstance(r, dict) else None) or "未知错误"
+        if not results and errors:
+            # 与 get_market_data 一致：全部失败不再返回"成功 + 空数据"
+            return {"ErrorId": "-7", "Error": "所有股票行情获取失败", "Errors": errors}
+        out = {"ErrorId": "0", "Data": {"dates": _extract_dates(results), "data": results}}
+        if errors:
+            out["Errors"] = errors
+        return out
 
     # get_sector_list
     if name == "get_sector_list":
-        return await pool.submit("get_sector_list", _pick_list_type(args, "listType"))
+        return _normalize_response(name, await pool.submit("get_sector_list",
+                                   _pick_list_type(args, "listType")))
 
     # get_stock_list_in_sector
     if name == "get_stock_list_in_sector":
