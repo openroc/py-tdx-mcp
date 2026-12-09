@@ -60,7 +60,6 @@ class TqWorker(mp.Process):
         self.log_queue = log_queue
         self.log_level = log_level
         self.tq: TqWrapper | None = None
-        self.task_count = 0
 
     def _report_init(self, ok: bool, message: str):
         """向父进程上报 TQ 初始化结果"""
@@ -152,8 +151,6 @@ class TqWorker(mp.Process):
             except Exception as e:
                 logger.error("Worker-%d 处理 %s 失败: %s", self.worker_id, task.method, e)
                 self.result_queue.put(Result(id=task.id, worker_id=self.worker_id, success=False, error=str(e)))
-
-            self.task_count += 1
 
         if self.tq:
             try:

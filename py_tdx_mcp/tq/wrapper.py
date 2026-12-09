@@ -91,7 +91,7 @@ def _parse(raw) -> dict:
     text = _s(raw)
     try:
         data = json.loads(text)
-    except:
+    except (ValueError, TypeError):
         return {"ErrorId": "-1", "Error": f"Invalid: {text[:200] if text else 'empty'}"}
     # 新版 DLL 的少数成功应答不带 ErrorId（例如交易日历只回 {"Date":[...]}），
     # 补成成功，避免上层把正常应答当成失败。
@@ -133,7 +133,7 @@ class TqWrapper:
         if self._conn_file and os.path.exists(self._conn_file):
             try:
                 os.unlink(self._conn_file)
-            except:
+            except OSError:
                 pass
             self._conn_file = None
 
@@ -249,17 +249,7 @@ class TqWrapper:
             return f"{text} 00:00:00"
         if len(text) == 16:
             return f"{text}:00"
-        if len(text) == 19:
-            return text
         return text
-
-    @staticmethod
-    def _convert_suffix(code: str) -> str:
-        suffix_map = {'.SZ': '.0', '.SH': '.1', '.BJ': '.2'}
-        for old, new in suffix_map.items():
-            if code.endswith(old):
-                return code[:-len(old)] + new
-        return code
 
     @staticmethod
     def _restore_suffix(code: str) -> str:
@@ -852,5 +842,5 @@ class TqWrapper:
         try:
             result = self.get_trading_calendar("SH", "", "")
             return result.get("ErrorId") == "0"
-        except:
+        except Exception:
             return False

@@ -9,10 +9,9 @@ import time
 from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
-from typing import Any
 
 from .config import Config
-from .worker import TqWorker, Task, Result
+from .worker import TqWorker, Task
 
 
 WATCHDOG_INTERVAL = 5          # 存活巡检间隔（秒）
@@ -75,7 +74,6 @@ class WorkerInfo:
     # 每个 worker 一条独立任务队列：
     # 共享队列时"任务归属哪个 worker"只是猜测，缩容时的停止哨兵也会被任意 worker 抢走
     task_queue: "mp.Queue | None" = None
-    task_count: int = 0
 
 
 class PoolManager:

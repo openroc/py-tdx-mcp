@@ -35,8 +35,6 @@ from mcp_api_specs import (  # noqa: E402
     LOCAL_ONLY_TOOLS,
     NOT_IMPLEMENTED,
     SPECS,
-    Spec,
-    camel,
     load_docs,
     map_param,
 )

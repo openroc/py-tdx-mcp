@@ -85,12 +85,6 @@ class TdxLoginHelper:
             self._pending = True
             self._succeeded = False
 
-    def mark_succeeded(self):
-        """Use when external state confirms login is already done."""
-        with self._lock:
-            self._pending = False
-            self._succeeded = True
-
     def mark_abandoned(self):
         """Give up on GUI login (retries exhausted) — pending cleared, not succeeded."""
         with self._lock:
@@ -118,20 +112,6 @@ class TdxLoginHelper:
     # ------------------------------------------------------------------
     # Sync blocking helpers (run in executor thread)
     # ------------------------------------------------------------------
-
-    def _check_window_state(self, window: TdxwWindow) -> bool:
-        """
-        Check a live TdxwWindow and login if needed.
-        Returns True if market window (already OK) or login succeeded.
-        """
-        if window.is_scan_login_page():
-            self.logger.info("Periodic check: scan-login page detected → closing + login")
-            window.close_scan_login()
-            time.sleep(POST_CLICK_DELAY)
-            return self._do_login_now(window)
-
-        # Window exists and isn't showing scan-login — assume OK
-        return True
 
     def _do_login_now(self, window: TdxwWindow) -> bool:
         """Execute credential entry on an active window."""
