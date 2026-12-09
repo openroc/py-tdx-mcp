@@ -937,8 +937,10 @@ async def route_tool_call(pool: PoolManager, name: str, args: dict) -> dict:
 
     # set_mainwnd_gp - 设置主窗口股票
     if name == "set_mainwnd_gp":
-        return _msg_to_error(await pool.submit("set_mainwnd_gp",
-                                               args.get("stockCode", "")))
+        stock_code = args.get("stockCode", "")
+        if not stock_code:
+            return {"ErrorId": ERR_INVALID_PARAM, "Error": "stockCode 不能为空"}
+        return _msg_to_error(await pool.submit("set_mainwnd_gp", stock_code))
 
     # send_file - 发送文件到客户端
     if name == "send_file":

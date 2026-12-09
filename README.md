@@ -9,12 +9,13 @@ Python 实现的 **通达信（TDX）MCP Server**：把 TQ 客户端 DLL 的行�
 > （没有 SSE 推送、没有 `Mcp-Session-Id` 会话协商），需要客户端按"裸 JSON-RPC over HTTP"
 > 对接。
 
-- **33 个 MCP 工具**：K 线、实时快照、交易日历、财务/经营/一致预期数据、板块成份股、
+- **55 个 MCP 工具**：K 线、实时快照、交易日历、财务/经营/一致预期数据、板块成份股、
   自选股与自建板块（会真的操作通达信客户端界面）。
 - **多进程工作池**：TQ DLL 不是线程安全的，因此每个请求跑在独立的 worker 进程里；
   worker 池支持弹性伸缩（2→4→2）、死 worker 自愈、客户端崩溃后自动重建。
-- **以文档为基准**：`docs/mcp-api/` 收录了上游 tqcenter 的 47 篇原始文档，本项目
-  逐接口核对入参/出参并有回归用例锁定（见 [API_TEST_REPORT.md](docs/mcp-api/API_TEST_REPORT.md)）。
+- **以文档为基准**：`docs/mcp-api/` 收录了上游 tqcenter 的 47 篇原始文档 + 本项目按官网
+  补写的 18 篇，共 65 篇；本项目逐接口核对入参/出参并有回归用例锁定
+  （见 [API_TEST_REPORT.md](docs/mcp-api/API_TEST_REPORT.md)）。
 
 > 参考实现：`H:\code\node-tdx-mcp`（Node 版）。本项目是它的 Python 对应实现，
 > 差异见 [COMPARISON.md](docs/mcp-api/COMPARISON.md)。
@@ -159,7 +160,7 @@ curl -s -X POST http://localhost:3100/mcp \
 
 ---
 
-## 工具清单（43 个）
+## 工具清单（55 个）
 
 ### 行情 / K 线
 
@@ -175,6 +176,10 @@ curl -s -X POST http://localhost:3100/mcp \
 | `get_divid_factors` | 分红配送（Bonus/AllotPrice/ShareBonus/Allotment） | `stockCode` |
 | `get_gb_info` | 股本数据（按日期列表） | `stockCode`, `dateList`, `count` |
 | `get_gb_info_by_date` | 股本数据（按日期区间） | `stockCode`, `startDate`, `endDate` |
+| `get_pricevol` | 批量前收盘价/现价/涨幅/总量 | `stockList` |
+| `get_zdt_data` | 批量涨跌停数据（开板次数、封板时间、封单量） | `stockList` |
+| `get_exday_data` | 日线资金统计（委托/撤单/成交/均价） | `stockCode` |
+| `get_exday_data_by_date` | 日线资金统计（按日期区间） | `stockCode` |
 
 ### 证券 / 板块列表
 
@@ -183,12 +188,15 @@ curl -s -X POST http://localhost:3100/mcp \
 | `get_stock_list` | 股票/板块/基金代码列表（`market` 如 `SH`/`SZ`/`10`） | `market` |
 | `get_stock_list_in_sector` | 指定板块的成份股 | `blockCode`, `listType` |
 | `get_sector_list` | A 股全部板块代码列表 | — |
+| `get_sector_list_ds` | 扩展市场（港股等）板块列表（`listType=1` 带名称） | — |
 | `get_stock_info` | 证券基本信息 | `stockCode` |
 | `get_stock_info_batch` | 批量证券基本信息 | `stockList` |
 | `get_more_info` | 股票扩展信息（82 个字段，可按 `fieldList` 筛选） | `stockCode` |
 | `get_more_info_batch` | 批量股票扩展信息 | `stockList` |
 | `get_relation` | 股票所属板块 | `stockCode` |
 | `get_cb_info` | 可转债基础信息 | `stockCode` |
+| `get_kzz_info_batch` | 批量可转债基础信息（转股价/评级/赎回回售条款） | `stockList` |
+| `get_stock_mark` | 批量股票标记（标记标志位与文字） | `stockList` |
 | `get_ipo_info` | 新股/新债申购 | `ipoType`, `ipoDate` |
 
 ### 财务 / 经营 / 一致预期
@@ -217,6 +225,11 @@ curl -s -X POST http://localhost:3100/mcp \
 | `clear_sector` | 清空自定义板块成份股 | `blockCode` |
 | `delete_sector` | 删除自定义板块 | `blockCode` |
 | `send_message` | 在客户端弹出一条消息 | `message` |
+| `get_mainwnd_info` | 客户端主窗口当前显示的证券与视图信息 | — |
+| `set_mainwnd_gp` | 把主窗口切换到指定证券 | `stockCode` |
+| `send_warn` | 向客户端发送预警信号（客户端会弹提示） | `stockList`, `timeList` |
+| `send_file` | 向客户端发送文件（登记到 TQ 策略数据浏览） | `filePath` |
+| `send_bt_data` | 向客户端发送回测数据 | `stockCode`, `timeList` |
 | `refresh_cache` | 刷新行情缓存（`market` 指定市场，`force` 强制刷新） | `market`, `force` |
 | `refresh_kline` | 刷新 K 线缓存 | `stockList`, `period` |
 
@@ -303,7 +316,7 @@ HTTP POST /mcp
 | `monitor.py` | 监控 `TdxW.exe`，必要时重启客户端 |
 | `login_helper.py` | 客户端 GUI 自动登录 |
 | `config.py` | config.ini / 环境变量 / 命令行三级配置 |
-| `tools.py` | 33 个 MCP 工具的 `inputSchema` |
+| `tools.py` | 55 个 MCP 工具的 `inputSchema` |
 | `log.py` | 日志初始化 |
 
 ---
@@ -405,9 +418,13 @@ dist\tdx-mcp.exe --port 3100
 
 ## 已知限制
 
-- **上游 16 个交易/委托类接口未实现**（`order_stock`、`query_stock_positions`、
+- **上游 13 个交易/委托类接口未实现**（`order_stock`、`query_stock_positions`、
   `stock_account`、`subscribe_hq` 等）——本项目定位为只读行情服务，且**刻意不暴露**
   这些工具（有用例断言它们不出现在 `tools/list` 里）。
+- **有副作用的工具会真的改客户端状态**：`set_mainwnd_gp`（切换主窗口显示的证券）、
+  `send_warn`（在客户端建立预警并弹提示）、`send_file`（把文件登记到 TQ 策略数据浏览）、
+  `send_bt_data`（写入客户端回测数据区）。回归用例只覆盖它们的**入参校验**，
+  不做实调，避免测试时反复打扰正在使用客户端的人。
 - **云端（TdxAiData）专有接口本地拿不到**：`get_minute_data`、`get_tick_data`、
   `get_call_auction` 等属于官网云端服务的能力，本地客户端没有对应 DLL 导出。
 - **官网枚举比客户端多**（详见 [COMPARISON.md](docs/mcp-api/COMPARISON.md) §9.2）：
@@ -469,9 +486,9 @@ py-tdx-mcp/
 │   ├── monitor.py       # TdxW.exe 监控与重启
 │   ├── login_helper.py  # 客户端 GUI 登录
 │   ├── config.py        # 配置解析
-│   ├── tools.py         # 33 个 MCP 工具 schema
+│   ├── tools.py         # 55 个 MCP 工具 schema
 │   └── log.py           # 日志
-├── docs/mcp-api/        # 上游 47 篇文档 + 一致性核对报告
+├── docs/mcp-api/        # 65 篇文档（上游 47 + 本项目补写 18）+ 一致性核对报告
 │   ├── README.md        # 文档索引与实现状态
 │   ├── COMPARISON.md    # 与上游文档 / Node 版的差异
 │   └── API_TEST_REPORT.md

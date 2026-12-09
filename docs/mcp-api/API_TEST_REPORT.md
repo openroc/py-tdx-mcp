@@ -15,7 +15,7 @@
 |--------|------|
 | **入参** | 文档 `## 参数` 表 → 驼峰映射 → 与 `tools/list` 公布的 `inputSchema` 比对（参数名 + 必填性） |
 | **出参** | 实调接口 → 文档 `## 返回值` 表（或 `## 返回示例`）里的字段必须出现在响应中（位置按接口族区分） |
-| **覆盖** | 47 篇文档每篇都要有用例；README 标 ❌ 的 18 个接口必须**没有**暴露成 MCP 工具；每个暴露出来的工具都要有用例 |
+| **覆盖** | 65 篇文档每篇都要有用例；README 标 ❌ 的 13 个接口必须**没有**暴露成 MCP 工具；每个暴露出来的工具都要有用例 |
 
 已知偏差写在 `tests/mcp_api_specs.py` 的 `known_*` 里，用例断言"实际偏差 == 已知偏差"，
 **出现新偏差即失败**（等于给文档/实现的一致性上了回归锁）。
@@ -23,21 +23,24 @@
 ## 总览
 
 ```
-128 passed, 6 skipped        # 全量 pytest tests
+191 passed, 11 skipped        # 全量 pytest tests
 ```
 
-其中文档一致性用例 `109 passed, 6 skipped`（`tests/test_mcp_api_docs.py`），
-入参校验/参数别名行为用例 `14 passed`（`tests/test_param_validation.py`）。
+其中文档一致性用例 `168 passed, 11 skipped`（`tests/test_mcp_api_docs.py`），
+其余为入参校验/参数别名行为用例与池伸缩用例。
 
 | 分类 | 数量 | 说明 |
 |------|------|------|
-| ✅ 入参出参都与文档一致 | 26 | 见下表 |
+| ✅ 入参出参都与文档一致 | 43 | 见下表 |
 | ✅ 上一轮的入参偏差 | 8 | **已消除**（见「已消除的偏差」） |
 | ✅ 上一轮的出参偏差 | 5 类 | **已消除**（见「已消除的偏差」） |
-| ❌ 文档标注未实现 | 18 | 未暴露成 MCP 工具（符合预期） |
-| ⏭️ 跳过实调 | 6 | `refresh_cache`（DLL 会崩调用进程，已隔离）+ 5 个有副作用的板块接口 |
+| ❌ 文档标注未实现 | 13 | 未暴露成 MCP 工具（符合预期） |
+| ⏭️ 跳过实调 | 11 | `refresh_cache`（DLL 会崩调用进程，已隔离）+ 5 个有副作用的板块接口 + `del_user_block` + 4 个客户端交互接口（`set_mainwnd_gp`/`send_file`/`send_warn`/`send_bt_data`，只校验入参） |
 
 > 上一轮（`9e86f19`）的结果是 19 一致 / 8 入参偏差 / 5 类出参偏差；本轮把这些偏差全部改到与文档一致。
+>
+> 2026-12-09 第二批：官网补齐的 12 个接口（含自选板/批量/量价/涨跌停/日线统计/主窗口/
+> 发文件发预警发回测数据）全部补上文档页与用例，工具数 43 → 55。
 
 ## 一致（入参出参全部命中）
 
@@ -118,14 +121,17 @@
 - `get_more_info`、`get_relation`、`get_scjy_value(_by_date)` 比文档多一层 `Value`（与 Node 一致）。
 - 多个接口的 DLL 返回字段比文档多（`get_stock_info` 多 52 个、`get_more_info` 多 6 个），文档只列了主要字段。
 
-## 未实现（18 个，README 标 ❌）
+## 未实现（13 个，README 标 ❌）
 
 `cancel_order_stock`、`order_stock`、`query_stock_orders`、`query_stock_positions`、
-`query_stock_asset`、`stock_account`、`send_bt_data`、`send_warn`、`send_file`、
-`download_file`、`exe_to_tdx`、`print_to_tdx`、`get_kzz_info`、`get_user_sector`、
+`query_stock_asset`、`stock_account`、
+`download_file`、`exe_to_tdx`、`print_to_tdx`、
 `get_subscribe_hq_stock_list`、`subscribe_hq`、`unsubscribe_hq`、`get_trackzs_etf_info`
 
 用例断言这些接口**没有**出现在 `tools/list` 里（防止交易类接口被误暴露）。
+
+> `send_warn` / `send_file` / `send_bt_data` / `get_user_sector` / `get_kzz_info`
+> 已在 2026-12-09 接入，不再属于未实现清单（`get_kzz_info` 由 `get_cb_info` 承接）。
 
 ## 跳过的实调（6 个）
 
@@ -133,6 +139,8 @@
 |------|------|
 | `refresh_cache` | **TQ DLL 的 `ReFreshCacheAll` 会让调用进程访问违例退出**（实测 `exitcode=3221225477`，独立进程复现），或把调用挂死。本轮已把它隔离到一次性子进程执行（`py_tdx_mcp/refresh.py`）：DLL 崩了只崩子进程，worker 存活，调用方拿到文档形状的 `{ErrorId, Error, run_id}`。但刷新动作本身仍无法成功，因此"出参字段"检查仍跳过，改由 `test_refresh_cache_isolated` 专门验证隔离效果与信封形状 |
 | `create_sector`/`rename_sector`/`clear_sector`/`delete_sector`/`send_user_block` | 有副作用（改客户端自建板块），由 `test_sector_lifecycle` 统一覆盖：建板块 → 写入 → 查成份股 → 改名 → 清空 → 删除，结束删除自建板块不留残留 |
+| `del_user_block` | 有副作用（改客户端自选板块），由 `test_sector_lifecycle` 一并覆盖 |
+| `set_mainwnd_gp`/`send_file`/`send_warn`/`send_bt_data` | 有副作用（切主窗口 / 登记文件 / 建预警 / 写回测数据），自动用例只覆盖**入参校验**（`test_client_interaction_param_validation`：非法入参统一 `ErrorId="-5"`，不落到客户端），不做实调 |
 
 ## 复现
 

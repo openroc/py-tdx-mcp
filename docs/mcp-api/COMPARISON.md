@@ -58,18 +58,22 @@ C 的归一化逻辑集中在 `main.py:_normalize_response` 与 `route_tool_call
 
 ## 2. 工具清单差异
 
-### 2.1 上游文档有、本地未实现（16 个）
+### 2.1 上游文档有、本地未实现（13 个）
 
 `cancel_order_stock`、`order_stock`、`query_stock_orders`、`query_stock_positions`、
-`query_stock_asset`、`stock_account`、`send_bt_data`、`send_warn`、`send_file`、
+`query_stock_asset`、`stock_account`、
 `download_file`、`exe_to_tdx`、`print_to_tdx`、
 `get_subscribe_hq_stock_list`、`subscribe_hq`、`unsubscribe_hq`、`get_trackzs_etf_info`
 
-均为交易/委托/客户端交互类能力，本项目定位为**只读行情服务**，未实现。
+均为交易/委托类能力，本项目定位为**只读行情服务**，未实现。
 B（Node）同样未实现这些为 MCP 工具。
 
-> 2026-12-09 核对时从这份清单里划掉两个：`get_user_sector`（本地新增，见 §9.4）、
-> `get_kzz_info`（本地以 `get_cb_info` 承接，见 §9.3）。
+> 2026-12-09 核对时从这份清单里划掉五个：`get_user_sector`（本地新增，见 §9.4）、
+> `get_kzz_info`（本地以 `get_cb_info` 承接，见 §9.3）、
+> `send_warn` / `send_file` / `send_bt_data`（本地已接入，见 §9.7）。
+>
+> 注意：这三个 `send_*` 会**改变客户端状态**（建预警 / 登记文件 / 写入回测数据），
+> 与其它只读接口不同，回归用例只覆盖它们的入参校验，不做实调。
 
 ### 2.2 B（Node）有、本地未实现（1 个）
 
@@ -406,7 +410,7 @@ mock 客户端于 2026/12/9 09:20 升级了 `PYPlugins\TPythClient.dll`（同刻
 ### 9.1 核对范围与结论
 
 以官网《通达信量化平台文档》快照（2026-12-09）为基准，逐条比对了本项目已实现的
-**33 个接口**的入参与出参：
+**55 个接口**的入参与出参：
 
 - 入参：除下文 §9.3 的三处外，已实现接口的参数名、必填性、默认值与官网一致
   （本项目用驼峰参数名，路由同时接受官网的蛇形写法，见 §1.1）。
@@ -480,7 +484,7 @@ mock 客户端于 2026/12/9 09:20 升级了 `PYPlugins\TPythClient.dll`（同刻
 
 | 接口 | 原因 |
 |------|------|
-| 16 个交易/委托类接口（§2.1） | 本项目定位为只读行情服务，刻意不暴露 |
+| 13 个交易/委托类接口（§2.1） | 本项目定位为只读行情服务，刻意不暴露 |
 | `get_minute_data` / `get_tick_data` / `get_call_auction` 等 | 官网云端（TdxAiData）能力，本地客户端无对应实现 |
 | 分钟线（`1m`/`5m`/…）数据 | **客户端没有 L2 权限**，TQ DLL 明确返回 `ErrorId=5`；需要给客户端开 L2 后重启客户端 |
 
@@ -492,5 +496,39 @@ mock 客户端于 2026/12/9 09:20 升级了 `PYPlugins\TPythClient.dll`（同刻
 > TQ 通道逐字段吻合（如 600000.SH 2026-12-08：O 10.48 / H 10.50 / L 10.18 /
 > C 10.27 / 量 67675584 / 额 69674.83 万）。
 > 本项目目前只走 TQ DLL，尚未接这条 fallback。
+
+### 9.7 官网第二批新增接口（2026-12-09，提交 `3fdaf29`）
+
+按官网《通达信量化平台文档》补齐的第二批接口，载荷与官方 `tqcenter.py` 逐条核对一致：
+
+| MCP 工具 | 官网接口 | DLL 载荷 |
+|-----------|----------|---------|
+| `get_kzz_info_batch` | `get_kzz_info_batch(stock_list, field_list)` | `GetTdxDataStr` type=30（批量可转债信息） |
+| `get_stock_mark` | `get_stock_mark(stock_list)` | `SetMsgToMain` type=18（股票标记） |
+| `get_sector_list_ds` | `get_sector_list_ds(list_type)` | `GetTdxDataStr` type=5 `market=110`（扩展市场板块） |
+| `get_pricevol` | `get_pricevol(stock_list)` | `GetTdxDataStr` type=24（量价） |
+| `get_zdt_data` | `get_zdt_data(stock_list)` | `GetTdxDataStr` type=26（涨跌停） |
+| `get_exday_data` | `get_exday_data(stock_code, count)` | `GetTdxDataStr` type=25 `request_type=1` |
+| `get_exday_data_by_date` | `get_exday_data_by_date(stock_code, start_date, end_date)` | `GetTdxDataStr` type=25 `request_type=2` |
+| `get_mainwnd_info` | `get_mainwnd_info()` | `GetTdxDataStr` type=31（主窗口信息） |
+| `set_mainwnd_gp` | `set_mainwnd_gp(stock_code)` | `SetMsgToMain` type=19（设置主窗口股票） |
+| `send_file` | `send_file(file_path)` | `SetMsgToMain` type=3 |
+| `send_warn` | `send_warn(stock_list, time_list, …)` | `SetMsgToMain` type=4 |
+| `send_bt_data` | `send_bt_data(stock_code, time_list, data_list, count)` | `SetMsgToMain` type=5 |
+
+三点说明：
+
+- **批量族**（type=24/26/30、`SetMsgToMain` type=18）的返回值是 `{代码: 记录}` 字典，
+  MCP 层统一整理成 `{ErrorId, Data: {代码: 记录}}`；`_batch` 同时支持
+  `GetTdxDataStr` 与 `SetMsgToMain` 两个入口，并按客户端的"股票池业务分页"
+  （`stock_batch_start_index` / `has_more_stock_batch` / `next_stock_batch_index`）
+  合并所有批次。
+- **客户端交互族**（`set_mainwnd_gp` / `send_file` / `send_warn` / `send_bt_data`）
+  会**改变客户端状态**，与其它只读接口不同：自动用例只覆盖它们的**入参校验**
+  （非法入参统一 `ErrorId:"-5"`，不落到客户端），不做实调，避免测试时打扰
+  正在使用客户端的人。
+- **`get_gb_info_by_date` 的日期参数是可选项**：实测省略 `startDate` / `endDate`
+  时客户端返回该股票的**全部**股本变动历史（上游签名里这两个参数本来就有默认值），
+  因此 schema 按可选暴露，文档同步标注（HTTP 桥 `127.0.0.1:17709` 仍要求这两个键）。
 
 

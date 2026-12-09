@@ -412,6 +412,81 @@ SPECS: dict[str, Spec] = {
         ["MainBusiness", "SafeValue", "HqDate", "ZTPrice", "DTPrice", "Zsz"],
         note="DLL 的 Value 是 {代码: 记录}，MCP 层放在 Data",
     ),
+    # ---------------- 官方补齐的批量 / 行情扩展接口 ----------------
+    "get_kzz_info_batch": _s(
+        "get_kzz_info_batch", "get_kzz_info_batch", {"stockList": ["113052.SH"]}, "data_code",
+        ["SetCode", "KZZCode", "KZZName", "HSCode", "HSName", "AGNow", "ZGPrice", "CurRate",
+         "RestScope", "PutBack", "ForceRedeem", "ZGDate", "EndPrice", "EndDate", "ZGRate",
+         "RealValue", "ExpireYield", "KZZScore", "HSScore", "RedeemDate", "RedeemPrice",
+         "PutDate", "PutPrice", "ZGCode", "ZGValue", "KZZNow", "KZZYj"],
+        note="DLL 的 Value 是 {代码: 记录}，MCP 层放在 Data",
+    ),
+    "get_stock_mark": _s(
+        "get_stock_mark", "get_stock_mark", {"stockList": ["600000.SH"]}, "data_code",
+        ["mark_flag", "mark_text"],
+        note="DLL 的 Value 是 {代码: 记录}，MCP 层放在 Data",
+    ),
+    "get_sector_list_ds": _s(
+        "get_sector_list_ds", "get_sector_list_ds", {"listType": 1}, "data_item",
+        ["Code", "Name"],
+        note="listType=0 时返回板块代码字符串列表；listType=1 返回 {Code, Name} 记录",
+    ),
+    "get_pricevol": _s(
+        "get_pricevol", "get_pricevol", {"stockList": ["600000.SH", "000001.SZ"]}, "data_code",
+        ["LastClose", "Now", "Zaf", "Volume"],
+        note="DLL 的 Value 是 {代码: 记录}，MCP 层放在 Data",
+    ),
+    "get_zdt_data": _s(
+        "get_zdt_data", "get_zdt_data", {"stockList": ["600000.SH"]}, "data_code",
+        ["TimeNow", "ZDTStatusNow", "ZDTStatusOri", "FirstTimeZT", "FirstTimeDT",
+         "LastOpenTimeZT", "LastOpenTimeDT", "LastTimeZT", "LastTimeDT", "OpenTimesZT",
+         "OpenTimesDT", "FDVolMaxZT", "FDVolMaxDT", "VolZT"],
+        note="DLL 的 Value 是 {代码: 记录}，MCP 层放在 Data",
+    ),
+    "get_exday_data": _s(
+        "get_exday_data", "get_exday_data", {"stockCode": "600000.SH", "count": 1}, "data_item",
+        ["Date", "BOrder", "BCancel", "SOrder", "SCancel", "BuyAvp", "SellAvp",
+         "TotalBOrder", "TotalSOrder", "Vol", "Amo", "VolNum", "CJBS"],
+    ),
+    "get_exday_data_by_date": _s(
+        "get_exday_data_by_date", "get_exday_data_by_date",
+        {"stockCode": "600000.SH", "startDate": "20261201", "endDate": "20261209"},
+        "data_item",
+        ["Date", "BOrder", "BCancel", "SOrder", "SCancel", "BuyAvp", "SellAvp",
+         "TotalBOrder", "TotalSOrder", "Vol", "Amo", "VolNum", "CJBS"],
+    ),
+    # ---------------- 客户端界面交互（会改变客户端状态） ----------------
+    "get_mainwnd_info": _s(
+        "get_mainwnd_info", "get_mainwnd_info", {}, "data",
+        ["ViewStr", "Title", "Code", "Name", "GPType", "BlockType", "MainPad", "Url",
+         "MainFrameRect", "ActiveViewRect", "PadInfo"],
+    ),
+    "set_mainwnd_gp": _s(
+        "set_mainwnd_gp", "set_mainwnd_gp", {"stockCode": "600000.SH"}, "top",
+        ["ErrorId", "Error", "run_id"],
+        skip="有副作用（会切换客户端主窗口显示的证券），不在自动用例里实调；"
+             "入参校验见 test_client_interaction_param_validation",
+    ),
+    "send_file": _s(
+        "send_file", "send_file", {"filePath": "test.txt"}, "top",
+        ["ErrorId", "Error", "run_id"],
+        skip="有副作用（会往客户端登记文件），不在自动用例里实调；"
+             "入参校验见 test_client_interaction_param_validation",
+    ),
+    "send_warn": _s(
+        "send_warn", "send_warn",
+        {"stockList": ["600000.SH"], "timeList": ["20251215141115"], "count": 1}, "top",
+        ["ErrorId", "Error", "run_id"],
+        skip="有副作用（会在客户端里真正建立预警并弹提示），不在自动用例里实调；"
+             "入参校验见 test_client_interaction_param_validation",
+    ),
+    "send_bt_data": _s(
+        "send_bt_data", "send_bt_data",
+        {"stockCode": "600000.SH", "timeList": ["20251215141115"], "count": 1}, "top",
+        ["ErrorId", "Error", "run_id"],
+        skip="有副作用（会写入客户端的回测数据区），不在自动用例里实调；"
+             "入参校验见 test_client_interaction_param_validation",
+    ),
     # ---------------- 通达信公式 ----------------
     "formula_zb": _s(
         "formula_zb", "formula_zb",
@@ -438,9 +513,11 @@ SPECS: dict[str, Spec] = {
 }
 
 #: 本地未实现的接口（README 标 ❌）：本项目定位为只读行情服务
+#: （`send_warn` / `send_file` / `send_bt_data` 已在 2026-12-09 接入，
+#:  但它们会改变客户端状态，调用需谨慎）
 NOT_IMPLEMENTED = [
     "cancel_order_stock", "order_stock", "query_stock_orders", "query_stock_positions",
-    "query_stock_asset", "stock_account", "send_bt_data", "send_warn", "send_file",
+    "query_stock_asset", "stock_account",
     "download_file", "exe_to_tdx", "print_to_tdx",
     "get_subscribe_hq_stock_list", "subscribe_hq", "unsubscribe_hq", "get_trackzs_etf_info",
 ]

@@ -165,10 +165,15 @@ def test_doc_coverage():
 
 
 @pytest.mark.parametrize("api", sorted(IMPLEMENTED))
-def test_spec_matches_doc(api):
+def test_spec_matches_doc(api, tools):
     """规格里写死的字段名必须真的出现在文档里（防止规格与文档脱节）。"""
     spec = IMPLEMENTED[api]
     doc = DOCS[api]
+    schema = tools[spec.tool]["inputSchema"]
+    if not schema.get("properties"):
+        # 无入参的接口（如 get_mainwnd_info）：文档本来就没有参数表
+        assert not doc.params, f"{api} 的 schema 没有入参，文档却列了参数"
+        return
     assert doc.params, f"{api} 的文档参数没解析出来，入参核对会变成空跑"
     unknown = [f for f in spec.fields if f not in doc.text]
     assert not unknown, f"{api} 的规格字段在文档里找不到: {unknown}"
@@ -349,6 +354,27 @@ def test_local_only_tools(tool, client, tools):
     for f in spec["fields"]:
         assert f in container, f"{tool} 缺少字段 {f}"
     RESULTS[f"{tool}·出参"] = ("一致", "本地独有工具，返回结构正常")
+
+
+def test_client_interaction_param_validation(client):
+    """客户端交互类接口的入参校验：非法入参不落到客户端（不产生副作用）。
+
+    `set_mainwnd_gp` / `send_file` / `send_warn` / `send_bt_data` 都会改变客户端状态，
+    所以自动用例只覆盖"入参非法 → 路由层直接拒绝"这一段，不做实调。
+    """
+    cases = [
+        ("set_mainwnd_gp", {"stockCode": ""}),
+        ("send_file", {"filePath": ""}),
+        ("send_warn", {"stockList": []}),
+        ("send_warn", {"stockList": ["600000.SH"], "timeList": ["20251215141115"], "count": 0}),
+        ("send_bt_data", {"stockCode": ""}),
+        ("send_bt_data", {"stockCode": "600000.SH", "timeList": ["20251215141115"], "count": 0}),
+    ]
+    for tool, args in cases:
+        resp = call_tool(client, tool, args)
+        assert resp.get("ErrorId") == "-5", f"{tool} 非法入参没有在路由层拦截: {resp}"
+        assert resp.get("Error"), f"{tool} 没有给出错误说明: {resp}"
+    RESULTS["客户端交互类·入参校验"] = ("一致", "非法入参统一 ErrorId=-5，未落到客户端")
 
 
 def test_sector_lifecycle(client):
