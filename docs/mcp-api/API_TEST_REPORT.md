@@ -142,6 +142,19 @@
 | `del_user_block` | 有副作用（改客户端自选板块），由 `test_sector_lifecycle` 一并覆盖 |
 | `set_mainwnd_gp`/`send_file`/`send_warn`/`send_bt_data` | 有副作用（切主窗口 / 登记文件 / 建预警 / 写回测数据），自动用例只覆盖**入参校验**（`test_client_interaction_param_validation`：非法入参统一 `ErrorId="-5"`，不落到客户端），不做实调 |
 
+## 错误可见性与协议健壮性回归（2026-12-09 新增）
+
+深审之后新增两组**行为**用例（不依赖文档，只看行为契约）：
+
+| 用例文件 | 条数 | 覆盖 |
+|----------|------|------|
+| `tests/test_error_visibility.py` | 7 | 失败不再被伪装成"成功 + 空数据"：专业数据族与 `price_df` 全部失败回 `ErrorId:"-7"`、部分失败附 `Errors`；`get_market_updown_count` 不再把池故障/DLL 报错折算成 0；`get_sector_list` 不再把 DLL 报错伪装成空板块列表 |
+| `tests/test_protocol_robustness.py` | 23 | JSON-RPC 层：非法 JSON → `-32700`、body 非对象 → `-32600`、`params`/`arguments` 非对象 → `-32602`、`notifications/initialized` → 202；必填参数缺失 → `ErrorId:"-5"`；整数入参不再被静默改成另一个语义（`count="10"` → 10，转不了 → `-5`）；列表入参传字符串不再被拆成字符 |
+
+```bash
+python -m pytest tests -q        # 221 passed, 11 skipped
+```
+
 ## 复现
 
 ```bash

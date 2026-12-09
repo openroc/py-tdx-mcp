@@ -434,6 +434,85 @@ def _pick_list_type(args: dict, canonical: str, default: int = 0) -> int:
     return default
 
 
+#: 各工具的必填参数——直接取自 tools.py 的 schema（单一事实来源，不两处维护）
+def _required_params() -> dict:
+    out: dict = {}
+    for tool in get_tools():
+        schema = tool.get("inputSchema") or {}
+        required = schema.get("required") or []
+        if required:
+            out[tool["name"]] = tuple(required)
+    return out
+
+
+REQUIRED_PARAMS = _required_params()
+
+#: 必填参数的双写法：schema 用驼峰，上游文档用蛇形（见 COMPARISON §1.1）。
+#: 路由两种写法都接受，所以必填校验也要两种都算"传了"。
+_REQUIRED_ALIASES = {
+    "get_stock_list_in_sector": {"listType": ("list_type",)},
+    "get_sector_list": {"listType": ("list_type",)},
+}
+
+
+def _has_value(value) -> bool:
+    """入参是否有"有效值"：None / 空串 / 空列表都算没传（0 与 False 算有值）。"""
+    if value is None:
+        return False
+    if isinstance(value, str):
+        return bool(value.strip())
+    if isinstance(value, (list, tuple, dict)):
+        return len(value) > 0
+    return True
+
+
+def _missing_required(name: str, args: dict) -> list:
+    """找出缺失的必填参数。"""
+    missing = []
+    aliases = _REQUIRED_ALIASES.get(name, {})
+    for key in REQUIRED_PARAMS.get(name, ()):
+        candidates = (key,) + tuple(aliases.get(key, ()))
+        if not any(_has_value(args.get(c)) for c in candidates):
+            missing.append(key)
+    return missing
+
+#: 需要按"列表"处理的入参（字符串按单个元素处理，不拆成字符）
+_LIST_ARGS = ("stockList", "stocks", "fieldList", "timeList", "priceList",
+              "closeList", "volumList", "bsFlagList", "warnTypeList", "reasonList",
+              "dataList")
+
+
+def _int_arg(args: dict, field: str, default: int):
+    """取整数参数，返回 ``(值, 错误信息)``。
+
+    转换失败不再静默改成另一个语义的值（比如 count="10" 变成 -1 = 拉全量历史），
+    而是让调用方回 ``ErrorId:"-5"``。
+    """
+    raw = args.get(field, default)
+    if raw is None:
+        return default, None
+    try:
+        return int(raw), None
+    except (TypeError, ValueError):
+        return None, f"{field} 必须是整数：{raw!r}"
+
+
+def _list_arg(args: dict, field: str) -> list:
+    """取列表参数。
+
+    字符串按"单个元素"处理，不再隐式 ``list("600519.SH")`` 拆成 9 个字符
+    （那样会静默发出 9 个"股票"给 DLL）。
+    """
+    value = args.get(field)
+    if value is None:
+        return []
+    if isinstance(value, (list, tuple)):
+        return list(value)
+    if isinstance(value, str):
+        return [value] if value.strip() else []
+    return [value]
+
+
 def _extract_dates(results: dict) -> list:
     """从各股票的原始 K 线结果中提取日期列表。
 
@@ -474,6 +553,22 @@ STOCK_CODE_RE = re.compile(r"^\d{6}\.(SH|SZ|BJ)$", re.IGNORECASE)
 ERR_INVALID_PARAM = "-5"
 
 
+def _jsonrpc_error(msg_id, code: int, message: str, status: int = 200):
+    """JSON-RPC 2.0 错误响应。
+
+    错误码按 JSON-RPC 规范：
+    -32700 解析错误（请求体不是合法 JSON）
+    -32600 非法请求（请求体不是对象 / method 不是字符串）
+    -32602 非法参数（params / arguments 不是对象）
+    -32601 方法不存在
+    """
+    return web.json_response({
+        "jsonrpc": "2.0",
+        "id": msg_id,
+        "error": {"code": code, "message": message},
+    }, status=status)
+
+
 async def handle_mcp(request):
     config: Config = request.app["config"]
     pool: PoolManager = request.app["pool"]
@@ -486,14 +581,41 @@ async def handle_mcp(request):
         if auth_header != expected:
             return web.json_response({"error": "Unauthorized"}, status=401)
 
+    # 读请求体：不用 request.json()，避免 Content-Type 不是 json 时直接抛错
     try:
-        body = await request.json()
-    except:
-        return web.json_response({"error": "Invalid JSON"}, status=400)
+        raw = await request.text()
+    except Exception as exc:  # 读 body 失败（含客户端中途断开）
+        logger.warning("读取请求体失败: %s", exc)
+        return _jsonrpc_error(None, -32700, "Parse error: cannot read request body", status=400)
+
+    try:
+        body = json.loads(raw) if raw.strip() else None
+    except ValueError:  # json.JSONDecodeError 是 ValueError 的子类
+        return _jsonrpc_error(None, -32700, "Parse error: Invalid JSON", status=400)
+
+    if not isinstance(body, dict):
+        # 之前这里直接 body.get(...) → AttributeError → HTTP 500，
+        # 客户端会当成"服务挂了"。
+        return _jsonrpc_error(None, -32600,
+                              "Invalid Request: body must be a JSON object", status=400)
 
     method = body.get("method")
     msg_id = body.get("id")
+    if method is None or not isinstance(method, str):
+        return _jsonrpc_error(msg_id, -32600,
+                              "Invalid Request: method must be a string", status=400)
     params = body.get("params", {})
+    if params is None:
+        params = {}
+    if not isinstance(params, dict):
+        return _jsonrpc_error(msg_id, -32602,
+                              "Invalid params: params must be an object", status=400)
+
+    # MCP 通知（没有 id，不该有响应体）；initialized 是标准握手流程的一环，
+    # 之前会被回 -32601，客户端会认为初始化失败。
+    if isinstance(method, str) and method.startswith("notifications/"):
+        logger.debug("MCP notification: %s", method)
+        return web.Response(status=202)
 
     # MCP 初始化
     if method == "initialize":
@@ -521,13 +643,22 @@ async def handle_mcp(request):
     if method == "tools/call":
         tool_name = params.get("name")
         arguments = params.get("arguments", {})
+        if arguments is None:
+            arguments = {}
+        if not isinstance(arguments, dict):
+            return _jsonrpc_error(msg_id, -32602,
+                                  "Invalid params: arguments must be an object", status=400)
+        if not isinstance(tool_name, str) or not tool_name:
+            return _jsonrpc_error(msg_id, -32602,
+                                  "Invalid params: name must be a non-empty string", status=400)
         logger.debug("MCP tools/call: %s", tool_name)
 
         try:
             result = await route_tool_call(pool, tool_name, arguments)
-        except Exception as e:
-            logger.error(f"Tool call error: {e}")
-            result = {"ErrorId": "-1", "Error": str(e)}
+        except Exception:
+            # 异常原文只进日志：回给客户端会泄露本机路径、队列细节等内部信息
+            logger.exception("工具调用失败: %s", tool_name)
+            result = {"ErrorId": "-1", "Error": f"工具 {tool_name} 调用失败，请查看服务端日志"}
 
         content = [{"type": "text", "text": json.dumps(result)}]
         return web.json_response({
@@ -536,11 +667,7 @@ async def handle_mcp(request):
             "result": {"content": content}
         })
 
-    return web.json_response({
-        "jsonrpc": "2.0",
-        "id": msg_id,
-        "error": {"code": -32601, "message": "Method not found"}
-    })
+    return _jsonrpc_error(msg_id, -32601, "Method not found")
 
 
 def _shape_user_sector(result: dict) -> dict:
@@ -574,6 +701,19 @@ def _shape_batch(result: dict, field_list: list) -> dict:
 
 async def route_tool_call(pool: PoolManager, name: str, args: dict) -> dict:
     """将 MCP 工具调用路由到 TQ 方法"""
+    # 列表类入参先归一：字符串按单个元素处理，
+    # 避免 list("600519.SH") 被拆成 9 个"股票"静默发给 DLL。
+    for key in _LIST_ARGS:
+        if key in args:
+            args[key] = _list_arg(args, key)
+    # 必填参数校验：schema 声明了必填的，路由层也要真的拦下来。
+    # 之前是"带着默认值继续调 DLL"，报错五花八门（甚至静默返回全量历史日历）。
+    missing = _missing_required(name, args)
+    if missing:
+        return {
+            "ErrorId": ERR_INVALID_PARAM,
+            "Error": f"缺少必填参数：{', '.join(missing)}",
+        }
     # get_market_data
     if name == "get_market_data":
         stock_list = args.get("stockList", [])
@@ -587,7 +727,7 @@ async def route_tool_call(pool: PoolManager, name: str, args: dict) -> dict:
         fill_data = args.get("fillData")
 
         if not stock_list:
-            return {"ErrorId": "-1", "Error": "stockList 不能为空"}
+            return {"ErrorId": ERR_INVALID_PARAM, "Error": "stockList 不能为空"}
         if str(period).lower() not in VALID_PERIODS:
             return {
                 "ErrorId": "-5",
@@ -603,7 +743,9 @@ async def route_tool_call(pool: PoolManager, name: str, args: dict) -> dict:
                 "Error": f"复权类型错误：{dividend_type}（支持 {', '.join(sorted(VALID_DIVIDEND_TYPES))}）",
             }
         dt = dt_text or "none"
-        count = int(count) if isinstance(count, (int, float)) else -1
+        count, count_err = _int_arg(args, "count", -1)
+        if count_err:
+            return {"ErrorId": ERR_INVALID_PARAM, "Error": count_err}
 
         results = {}
         errors = {}
@@ -699,11 +841,9 @@ async def route_tool_call(pool: PoolManager, name: str, args: dict) -> dict:
     # get_trading_dates
     # 文档：count>0 时返回从结束日期往前最近的 count 个交易日（DLL 原生支持）
     if name == "get_trading_dates":
-        count = args.get("count", -1)
-        try:
-            count = int(count)
-        except (TypeError, ValueError):
-            count = -1
+        count, count_err = _int_arg(args, "count", -1)
+        if count_err:
+            return {"ErrorId": ERR_INVALID_PARAM, "Error": count_err}
         return _normalize_response(name, await pool.submit("get_trading_calendar",
                                   args.get("market", ""),
                                   args.get("startTime", ""),
@@ -832,9 +972,13 @@ async def route_tool_call(pool: PoolManager, name: str, args: dict) -> dict:
 
     # get_ipo_info
     if name == "get_ipo_info":
-        return _shape_ipo_info(await pool.submit("get_ipo_info",
-                                  args.get("ipoType", 0),
-                                  args.get("ipoDate", 0)))
+        ipo_type, type_err = _int_arg(args, "ipoType", 0)
+        if type_err:
+            return {"ErrorId": ERR_INVALID_PARAM, "Error": type_err}
+        ipo_date, date_err = _int_arg(args, "ipoDate", 0)
+        if date_err:
+            return {"ErrorId": ERR_INVALID_PARAM, "Error": date_err}
+        return _shape_ipo_info(await pool.submit("get_ipo_info", ipo_type, ipo_date))
 
     # get_more_info
     if name == "get_more_info":
@@ -883,10 +1027,9 @@ async def route_tool_call(pool: PoolManager, name: str, args: dict) -> dict:
 
     # get_user_sector - 用户自选板块列表
     if name == "get_user_sector":
-        try:
-            block_bond = int(args.get("blockBond", 0) or 0)
-        except (TypeError, ValueError):
-            block_bond = 0
+        block_bond, bond_err = _int_arg(args, "blockBond", 0)
+        if bond_err:
+            return {"ErrorId": ERR_INVALID_PARAM, "Error": bond_err}
         return _shape_user_sector(await pool.submit("get_user_block", block_bond))
 
     # del_user_block - 从自选板块里删除成份股（modify_type=1）
@@ -918,10 +1061,9 @@ async def route_tool_call(pool: PoolManager, name: str, args: dict) -> dict:
 
     # get_sector_list_ds - 扩展市场板块代码列表
     if name == "get_sector_list_ds":
-        try:
-            list_type = int(args.get("listType", 0))
-        except (TypeError, ValueError):
-            list_type = 0
+        list_type, type_err = _int_arg(args, "listType", 0)
+        if type_err:
+            return {"ErrorId": ERR_INVALID_PARAM, "Error": type_err}
         return _unwrap(await pool.submit("get_sector_list_ds", list_type))
 
     # get_pricevol - 批量取价格与成交量
@@ -943,10 +1085,9 @@ async def route_tool_call(pool: PoolManager, name: str, args: dict) -> dict:
         stock_code = args.get("stockCode", "")
         if not stock_code:
             return {"ErrorId": ERR_INVALID_PARAM, "Error": "stockCode 不能为空"}
-        try:
-            count = int(args.get("count", 1))
-        except (TypeError, ValueError):
-            count = 1
+        count, count_err = _int_arg(args, "count", 1)
+        if count_err:
+            return {"ErrorId": ERR_INVALID_PARAM, "Error": count_err}
         return _unwrap(await pool.submit("get_exday_data", stock_code, count))
 
     # get_exday_data_by_date - 按日期区间取日线统计数据
@@ -981,10 +1122,9 @@ async def route_tool_call(pool: PoolManager, name: str, args: dict) -> dict:
         stock_list = list(args.get("stockList", []) or [])
         if not stock_list:
             return {"ErrorId": ERR_INVALID_PARAM, "Error": "stockList 不能为空"}
-        try:
-            count = int(args.get("count", 1))
-        except (TypeError, ValueError):
-            count = 1
+        count, count_err = _int_arg(args, "count", 1)
+        if count_err:
+            return {"ErrorId": ERR_INVALID_PARAM, "Error": count_err}
         if count <= 0:
             return {"ErrorId": ERR_INVALID_PARAM, "Error": "count 必须大于 0"}
         return _msg_to_error(await pool.submit("send_warn", stock_list,
@@ -1002,14 +1142,13 @@ async def route_tool_call(pool: PoolManager, name: str, args: dict) -> dict:
         stock_code = args.get("stockCode", "")
         if not stock_code:
             return {"ErrorId": ERR_INVALID_PARAM, "Error": "stockCode 不能为空"}
-        try:
-            count = int(args.get("count", 1))
-        except (TypeError, ValueError):
-            count = 1
+        count, count_err = _int_arg(args, "count", 1)
+        if count_err:
+            return {"ErrorId": ERR_INVALID_PARAM, "Error": count_err}
         if count <= 0:
             return {"ErrorId": ERR_INVALID_PARAM, "Error": "count 必须大于 0"}
         data_list = args.get("dataList", []) or []
-        rows = [list(row or []) for row in data_list]
+        rows = [row if isinstance(row, list) else [row] for row in data_list]
         return _msg_to_error(await pool.submit("send_bt_data", stock_code,
                                                list(args.get("timeList", []) or []),
                                                rows, count))
@@ -1019,18 +1158,15 @@ async def route_tool_call(pool: PoolManager, name: str, args: dict) -> dict:
     # 所以"设置公式数据"和"计算公式"必须放在同一次调用里（见 wrapper.formula_run）。
     if name in ("formula_zb", "formula_xg", "formula_exp"):
         formula_type = {"formula_zb": 0, "formula_xg": 1, "formula_exp": 2}[name]
-        try:
-            count = int(args.get("count", 20))
-        except (TypeError, ValueError):
-            count = 20
-        try:
-            dividend_type = int(args.get("dividendType", 1))
-        except (TypeError, ValueError):
-            dividend_type = 1
-        try:
-            xsflag = int(args.get("xsflag", -1))
-        except (TypeError, ValueError):
-            xsflag = -1
+        count, count_err = _int_arg(args, "count", 20)
+        if count_err:
+            return {"ErrorId": ERR_INVALID_PARAM, "Error": count_err}
+        dividend_type, div_err = _int_arg(args, "dividendType", 1)
+        if div_err:
+            return {"ErrorId": ERR_INVALID_PARAM, "Error": div_err}
+        xsflag, xs_err = _int_arg(args, "xsflag", -1)
+        if xs_err:
+            return {"ErrorId": ERR_INVALID_PARAM, "Error": xs_err}
         return await pool.submit("formula_run",
                                   formula_type,
                                   args.get("formulaName", ""),
@@ -1046,10 +1182,9 @@ async def route_tool_call(pool: PoolManager, name: str, args: dict) -> dict:
 
     # formula_get_all - 公式列表
     if name == "formula_get_all":
-        try:
-            formula_type = int(args.get("formulaType", 0))
-        except (TypeError, ValueError):
-            formula_type = 0
+        formula_type, type_err = _int_arg(args, "formulaType", 0)
+        if type_err:
+            return {"ErrorId": ERR_INVALID_PARAM, "Error": type_err}
         return await pool.submit("formula_get_all", formula_type, _timeout=300)
 
     # get_gb_info

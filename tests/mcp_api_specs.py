@@ -460,6 +460,8 @@ SPECS: dict[str, Spec] = {
         "get_mainwnd_info", "get_mainwnd_info", {}, "data",
         ["ViewStr", "Title", "Code", "Name", "GPType", "BlockType", "MainPad", "Url",
          "MainFrameRect", "ActiveViewRect", "PadInfo"],
+        allow_partial=True,
+        note="返回字段随客户端主窗口状态变化（PadInfo 只在主窗口有可见页签时才有）",
     ),
     "set_mainwnd_gp": _s(
         "set_mainwnd_gp", "set_mainwnd_gp", {"stockCode": "600000.SH"}, "top",

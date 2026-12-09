@@ -42,8 +42,24 @@ C 的归一化逻辑集中在 `main.py:_normalize_response` 与 `route_tool_call
 | 场景 | A 文档 | B Node | C 本地 |
 |------|--------|--------|--------|
 | 成功 | 直接返回数据 | `ErrorId:"0"` | `ErrorId:"0"`（批量类工具全部子请求失败时为 `"-7"` + `Errors`：`get_market_data`、`price_df`、专业数据族） |
-| 入参非法 | 抛异常 | 抛异常 → `ErrorId:"-1"` | 周期非法 → `ErrorId:"-5"`；其余多为**静默兜底**（见 §5） |
+| 入参非法 | 抛异常 | 抛异常 → `ErrorId:"-1"` | **统一 `ErrorId:"-5"`**：必填参数缺失（按 `tools/list` 的 schema 判定）、周期/复权/市场代码非法、整数参数转不了（见 §1.5） |
 | DLL 空指针 | — | `ErrorId:"-1"` + `Error` | `_parse()` 兜底为 `{"ErrorId":"-1","Error":"Invalid: ..."}` |
+
+### 1.5 协议层（JSON-RPC）的错误码
+
+MCP 走 JSON-RPC 2.0 over HTTP，**请求本身不合法**时按 JSON-RPC 规范回错误对象
+（HTTP 400 + `error`），不再抛 500：
+
+| 情况 | HTTP | JSON-RPC code |
+|------|------|---------------|
+| 请求体不是合法 JSON | 400 | `-32700` Parse error |
+| 请求体不是对象 / `method` 不是字符串 | 400 | `-32600` Invalid Request |
+| `params` 或 `arguments` 不是对象 | 400 | `-32602` Invalid params |
+| 方法不存在 | 200 | `-32601` Method not found |
+| `notifications/*`（如 `notifications/initialized`） | 202 | 无响应体 |
+
+工具调用**内部**出错时，仍按 `{ErrorId, Error}` 信封返回（`ErrorId:"-1"`），
+异常原文只写日志、不回给客户端（避免泄露本机路径等内部信息）。
 
 ### 1.4 字段筛选（`field_list` / `fieldList`）
 
@@ -272,6 +288,13 @@ C 的 `main.py` 里只有 4 个工具走了 `_normalize_response`（`get_stock_l
 | 18 | `get_sector_list` 恒返回 `ErrorId:"0"` + 空列表（DLL 报错被伪装成"今天没有板块"） | `tq/wrapper.py` 保留 DLL 的 `ErrorId`/`Error`；路由改走 `_normalize_response` |
 | 19 | `_normalize_response` / `_unwrap` 按类型判断 `ErrorId`（非字符串一律当成功），整数 `ErrorId=5` 会被判成成功 | 改为 `str(ErrorId)` 比较：`None`/空串视为成功，其余非 `"0"` 一律按错误透出 |
 | 20 | K 线接口把单只股票的失败放在 DLL 返回的 `Error` 字典里、顶层 `ErrorId` 仍是 `"0"`，上层读成"成功但没有数据" | `tq/wrapper.py` 的 `get_market_data()` 挑出该 `Error` 字典，返回 `ErrorId:"2"` + 错误原文 |
+| 21 | 畸形 JSON-RPC 请求 → HTTP 500（body 是数组、`params` 为 null 等），调用方会当成"服务挂了" | `main.py` 按 JSON-RPC 规范回 `-32700` / `-32600` / `-32602`（HTTP 400），见 §1.5 |
+| 22 | 裸 `except:` 吞掉 `asyncio.CancelledError`（3.8+ 起它继承 `BaseException`），破坏协作式取消 | 只捕获 `Exception`；读 body 失败单独兜底 |
+| 23 | 工具调用异常时把 `str(e)` 原样回给客户端（泄露本机绝对路径、队列细节） | 对外只回固定文案 + 错误码，异常原文进日志（`logger.exception`） |
+| 24 | 18+ 个工具 schema 声明必填、路由层不校验（缺参会带着默认值继续调 DLL，返回五花八门的 DLL 错误甚至静默返回全量数据） | 新增表驱动必填校验层，**必填项直接取自 `tools.py` 的 schema**（单一事实来源）；缺参统一 `ErrorId:"-5"` |
+| 25 | 整数入参转换失败被静默改成另一个语义的值（`count="10"` → `-1` = 拉全量历史） | 统一用 `_int_arg()`：转换不了就回 `ErrorId:"-5"` |
+| 26 | 列表入参传字符串时被 `list()` 拆成字符（`stockList="600519.SH"` → 9 个"股票"） | 路由入口统一归一：字符串按单个元素处理 |
+| 27 | MCP 握手必经的 `notifications/initialized` 被回 `-32601 Method not found` | 通知类请求回 202（无响应体），见 §1.5 |
 
 ### 实测验证（真实 DLL：`S:\win-apps\new_tdx_mock\PYPlugins\TPythClient.dll`）
 
@@ -295,6 +318,17 @@ C 的 `main.py` 里只有 4 个工具走了 `_normalize_response`（`get_stock_l
 - **`list_type` / `listType` 双写法兼容**：`get_stock_list` / `get_sector_list` /
   `get_stock_list_in_sector` 的路由两种写法都接受（schema 里的那个优先），按文档传参不再被忽略。
 - 回归用例：`tests/test_param_validation.py`（14 条）。
+
+### 本轮已修复（P3，必填参数与协议层）
+
+- **必填参数统一校验**：新增表驱动校验层，必填项**直接取自 `tools.py` 的 schema**
+  （单一事实来源，不会两处漂移）。缺参统一 `ErrorId:"-5"`，不再带着默认值继续调 DLL
+  （之前 `get_trading_calendar` 会静默忽略 `market` 返回全量历史日历，
+  `send_warn` 会回 DLL 的 `time_list length = 0`）。
+- **协议层按 JSON-RPC 规范回错**：畸形请求不再 500，见 §1.5。
+- **整数/列表入参不再静默改语义**：`count="10"` 按 10 处理，转不了就 `-5`；
+  列表传字符串按单个元素处理，不再被拆成字符。
+- 回归用例：`tests/test_error_visibility.py`（7 条）、`tests/test_protocol_robustness.py`（23 条）。
 
 ### 仍未修复（P2，健壮性与命名一致性）
 

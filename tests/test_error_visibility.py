@@ -107,13 +107,13 @@ def test_prodata_all_success_has_no_errors(client):
 
 
 def test_price_df_all_failed_is_not_success(client):
-    resp = call_tool(client, "price_df", {"stockList": [BAD_CODE]})
+    resp = call_tool(client, "price_df", {"stockList": [BAD_CODE], "period": "1d"})
     assert resp.get("ErrorId") == "-7", f"全部失败却返回了成功: {resp}"
     assert BAD_CODE in (resp.get("Errors") or {}), f"失败明细里没有 {BAD_CODE}: {resp}"
 
 
 def test_price_df_partial_failure_reports_errors(client):
-    resp = call_tool(client, "price_df", {"stockList": [GOOD_CODE, BAD_CODE]})
+    resp = call_tool(client, "price_df", {"stockList": [GOOD_CODE, BAD_CODE], "period": "1d"})
     assert resp.get("ErrorId") == "0", resp
     data = (resp.get("Data") or {}).get("data") or {}
     assert GOOD_CODE in data, resp
