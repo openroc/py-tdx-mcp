@@ -1,4 +1,28 @@
-"""TQ DLL cffi 封装"""
+"""TQ DLL cffi 封装
+
+新版 TPythClient.dll（通达信新客户端）改用 **JSON RPC** 协议：
+
+====================  ==========================================================
+导出                   签名
+====================  ==========================================================
+InitConnect           ``(json)`` —— 单参 JSON，含 path/dll_path/run_mode/
+                      py_version/isReInit
+GetTdxDataStr         ``(run_id, json, timeout)`` —— 通用查询
+SetMsgToMain          ``(run_id, json, timeout)`` —— 客户端交互（消息/自选股/板块）
+GetProDataInStr       ``(run_id, json, timeout)`` —— 专业数据（财务/经营/成交）
+====================  ==========================================================
+
+旧版按位置传参的导出（``GetHISDATsInStr`` / ``GetREPORTInStr`` /
+``GetStockListInStr`` / …）在新版 DLL 下统一返回
+``{"ErrorId":"7","Error":"server return none"}``，已全部改走 JSON RPC。
+
+两个已知的新版 DLL 行为（实测）：
+
+* ``CloseConnect`` 在**外部进程**调用时必定触发 0xC0000005 访问违例（官方
+  ``tqcenter.py`` 只在客户端内进程里用），因此这里不再调用它，只清理连接文件。
+* 专业数据（``GetProDataInStr``）的 ``type`` 必须是**整数**，写成字符串会被
+  DLL 判为 ``{"ErrorId":"10","Error":"json has no id:..."}``。
+"""
 import cffi
 import json
 import os
@@ -27,30 +51,10 @@ def _add_dll_dir(dll_path: str):
             os.environ['PATH'] = current_path + ';' + dll_dir
 
 _ffi.cdef("""
-    const char* InitConnect(const char* fileName, const char* dllPath, int runMode, int pythonVersion, int reInitialized);
-    void CloseConnect(int runId, int runMode);
-    const char* GetStockListInStr(int runId, const char* market, int timeout);
-    const char* GetHISDATsInStr(int runId, const char* code, const char* startTime, const char* endTime,
-                                const char* period, int dividendType, int count, int timeout);
-    const char* GetREPORTInStr(int runId, const char* code, int timeout);
-    const char* GetSTOCKInStr(int runId, const char* code, int timeout);
-    const char* GetBlockListInStr(int runId, int timeout);
-    const char* GetBlockStocksInStr(int runId, const char* blockCode, int listType, int timeout);
+    const char* InitConnect(const char* jsonStr);
+    const char* GetTdxDataStr(int runId, const char* jsonStr, int timeout);
+    const char* SetMsgToMain(int runId, const char* jsonStr, int timeout);
     const char* GetProDataInStr(int runId, const char* jsonStr, int timeout);
-    const char* GetCWDATAInStr(int runId, const char* code, const char* startTime, const char* endTime, int timeout);
-    const char* ReFreshCacheAll(int runId, int timeout);
-    const char* ReFreshCacheKLine(int runId, const char* codes, const char* period, int timeout);
-    const char* UserBlockControl(int runId, int type, const char* code, const char* name, int timeout);
-    const char* GetCBINFOInStr(int runId, const char* code, int timeout);
-    const char* GetMoreInfoInStr(int runId, const char* code, int timeout);
-    const char* GetGbInfoInStr(int runId, const char* code, int timeout);
-    const char* GetIPOINFOInStr(int runId, int type, int date, int timeout);
-    const char* GetUserBlockInStr(int runId, int timeout);
-    const char* GetGPBlockInStr(int runId, const char* code, int timeout);
-    const char* GetTradeCalendarInStr(int runId, const char* market, const char* startTime, const char* endTime, int count, int timeout);
-    const char* TdxFuncMain(int runId, int type, const char* jsonStr, int timeout);
-    const char* ExecToTdx(int runId, const char* cmd, int timeout);
-    const char* SetResToMain(int runId, int runMode, const char* data, int timeout);
 """)
 
 
@@ -70,30 +74,14 @@ def _s(b) -> str:
 def _parse(raw) -> dict:
     text = _s(raw)
     try:
-        return json.loads(text)
+        data = json.loads(text)
     except:
         return {"ErrorId": "-1", "Error": f"Invalid: {text[:200] if text else 'empty'}"}
-
-
-# 季报分界点（MMDD）
-_QUARTER_ENDS = (331, 630, 930, 1231)
-
-
-def _quarter_date(year: int, mmdd: int) -> str:
-    """把 (year, mmdd) 转换为 YYYYMMDD 日期串。
-
-    仅当 year > 0 且 mmdd 是季报分界点（331/630/930/1231）时能唯一确定一个日期；
-    其余组合（最新一期、倒数第 N 期、向前推 N 年同期）无法用日期串表达，返回空串，
-    由 DLL 按 year/mmdd 自行解释。
-    """
-    try:
-        year = int(year)
-        mmdd = int(mmdd)
-    except (TypeError, ValueError):
-        return ""
-    if year > 0 and mmdd in _QUARTER_ENDS:
-        return f"{year:04d}{mmdd:04d}"
-    return ""
+    # 新版 DLL 的少数成功应答不带 ErrorId（例如交易日历只回 {"Date":[...]}），
+    # 补成成功，避免上层把正常应答当成失败。
+    if isinstance(data, dict) and "ErrorId" not in data and "Error" not in data:
+        data["ErrorId"] = "0"
+    return data
 
 
 class TqWrapper:
@@ -106,6 +94,8 @@ class TqWrapper:
         self._lib = None
         self._run_id = None
         self._run_mode = -1
+        # DLL 用这个数字判断宿主 Python 版本（官方 tqcenter.py：主版本+次版本拼接）
+        self._py_version = int(f"{sys.version_info.major}{sys.version_info.minor}")
 
     def _create_conn_file(self) -> str:
         """创建连接文件"""
@@ -140,7 +130,14 @@ class TqWrapper:
     def initialize(self) -> dict:
         self.load()
         self._create_conn_file()
-        result = self._lib.InitConnect(_b(self._conn_file), _b(self.dll_path), self._run_mode, 311, 0)
+        request = {
+            "path": self._conn_file,
+            "dll_path": self.dll_path,
+            "run_mode": self._run_mode,
+            "py_version": self._py_version,
+            "isReInit": False,
+        }
+        result = self._lib.InitConnect(_b(json.dumps(request, ensure_ascii=False)))
         data = _parse(result)
         if data.get("ErrorId") == "0" or data.get("ErrorId") == "12":
             self._run_id = int(data.get("run_id", "-1"))
@@ -149,9 +146,9 @@ class TqWrapper:
         return data
 
     def close(self):
-        if self._lib and self._run_id is not None:
-            self._lib.CloseConnect(self._run_id, self._run_mode)
-            self._run_id = None
+        # 新版 DLL 的 CloseConnect 在外部进程调用必定 0xC0000005 崩溃，
+        # 因此只清理连接文件，不发关闭请求。
+        self._run_id = None
         self._cleanup_conn_file()
 
     def reinitialize(self) -> dict:
@@ -163,8 +160,30 @@ class TqWrapper:
         self._create_conn_file()
         return self.initialize()
 
-    def _call_no_retry(self, func) -> dict:
-        result = func()
+    # ======== JSON RPC ========
+
+    def _rpc(self, payload: dict, timeout: int) -> dict:
+        """通用查询（GetTdxDataStr）"""
+        body = dict(payload)
+        body["id"] = self._run_id
+        result = self._lib.GetTdxDataStr(
+            self._run_id, _b(json.dumps(body, ensure_ascii=False)), timeout)
+        return _parse(result)
+
+    def _rpc_msg(self, payload: dict, timeout: int) -> dict:
+        """客户端交互（SetMsgToMain）：消息、自选股、自定义板块"""
+        body = dict(payload)
+        body["id"] = self._run_id
+        result = self._lib.SetMsgToMain(
+            self._run_id, _b(json.dumps(body, ensure_ascii=False)), timeout)
+        return _parse(result)
+
+    def _rpc_pro(self, payload: dict, timeout: int) -> dict:
+        """专业数据（GetProDataInStr）：财务/经营/成交数据"""
+        body = dict(payload)
+        body["id"] = self._run_id
+        result = self._lib.GetProDataInStr(
+            self._run_id, _b(json.dumps(body, ensure_ascii=False)), timeout)
         return _parse(result)
 
     @staticmethod
@@ -193,30 +212,83 @@ class TqWrapper:
                 return code[:-len(old)] + new
         return code
 
-    def get_stock_list(self, market: str, list_type: int = 0) -> dict:
-        return self._call_no_retry(lambda: self._lib.GetStockListInStr(self._run_id, _b(market), list_type))
+    @staticmethod
+    def _normalize_dividend(dividend_type) -> str:
+        """复权类型统一成字符串（none/front/back），DLL 按字符串解析。"""
+        if isinstance(dividend_type, str):
+            text = dividend_type.strip().lower()
+            return text if text in ("none", "front", "back") else "none"
+        # 兼容旧版的整数写法（none=10, front=1, back=2）
+        return {10: "none", 1: "front", 2: "back"}.get(dividend_type, "none")
+
+    # ======== 行情 ========
+
+    def get_stock_list(self, market: str, list_type: int = 0, timeout: int = 60000) -> dict:
+        return self._rpc({"type": 0, "market": market, "list_type": list_type}, timeout)
 
     def get_market_data(self, code: str, start_time: str, end_time: str, period: str,
-                        dividend_type: int = 0, count: int = -1, timeout: int = 60000) -> dict:
-        start_str = self._convert_time(start_time)
+                        dividend_type: Any = "none", count: int = -1, timeout: int = 60000) -> dict:
         if not end_time:
             from datetime import datetime
             end_time = datetime.now().strftime("%Y%m%d%H%M%S")
-        end_str = self._convert_time(end_time)
-        return self._call_no_retry(lambda: self._lib.GetHISDATsInStr(
-            self._run_id, _b(code), _b(start_str), _b(end_str), _b(period), dividend_type, count, timeout))
+        # count 模式下只用 end_time，忽略 start_time（与官方 tqcenter.py 一致）
+        if count > 0:
+            start_str = ''
+            end_str = self._convert_time(end_time)
+        else:
+            start_str = self._convert_time(start_time)
+            end_str = self._convert_time(end_time)
+        payload = {
+            "type": 1,
+            "stock_list": [code],
+            "start_time": start_str,
+            "end_time": end_str,
+            "period": period,
+            "dividend_type": self._normalize_dividend(dividend_type),
+            "count": count,
+            "stock_page_index": 0,
+            "stock_page_size": 100,
+        }
+        data = self._rpc(payload, timeout)
+        if data.get("ErrorId") != "0":
+            return data
+        # Value 是按股票代码索引的字典，取出本次请求那只股票的字段表
+        value = data.get("Value")
+        if isinstance(value, dict):
+            inner = value.get(code)
+            if isinstance(inner, dict):
+                out = dict(inner)
+                out.setdefault("ErrorId", "0")
+                return out
+        return data
+
+    def get_market_snapshot(self, code: str, fieldList: list | None = None, timeout: int = 60000) -> dict:
+        return self._rpc({"type": 3, "stock_code": code}, timeout)
 
     def get_trading_calendar(self, market: str, start_time: str, end_time: str,
                              count: int = -1, timeout: int = 10000) -> dict:
-        start_str = self._convert_time(start_time)
-        end_str = self._convert_time(end_time)
-        return self._call_no_retry(lambda: self._lib.GetTradeCalendarInStr(
-            self._run_id, _b(market), _b(start_str), _b(end_str), count, timeout))
+        return self._rpc({
+            "type": 12,
+            "market": market,
+            "start_time": self._convert_time(start_time),
+            "end_time": self._convert_time(end_time),
+            "count": count,
+        }, timeout)
+
+    def get_divid_factors(self, code: str, start_time: str, end_time: str, timeout: int = 10000) -> dict:
+        return self._rpc({
+            "type": 4,
+            "stock_code": code,
+            "start_time": self._convert_time(start_time),
+            "end_time": self._convert_time(end_time),
+        }, timeout)
+
+    # ======== 板块 ========
 
     def get_sector_list(self, list_type: int = 0) -> dict:
         # 文档（get_sector_list.md）：本接口相当于 get_stock_list('10')，
         # 即"A股全部板块代码列表"，而不是客户端的自建板块列表。
-        r = self._call_no_retry(lambda: self._lib.GetStockListInStr(self._run_id, _b("10"), list_type))
+        r = self._rpc({"type": 5, "market": 10, "list_type": list_type}, 5000)
         sectors = r.get("Value", r.get("Data", []))
         if not isinstance(sectors, list):
             return {"ErrorId": "0", "Data": []}
@@ -229,7 +301,12 @@ class TqWrapper:
             block_code = "BKCODE." + block_code
         elif block_type == 2:
             block_code = "QH." + block_code
-        r = self._call_no_retry(lambda: self._lib.GetBlockStocksInStr(self._run_id, _b(block_code), list_type, 5000))
+        r = self._rpc({
+            "type": 6,
+            "block_code": block_code,
+            "block_type": block_type,
+            "list_type": list_type,
+        }, 5000)
         if list_type != 0:
             return r
         # list_type=0: 返回代码列表，需要把 .1/.0/.2 后缀还原为 .SH/.SZ/.BJ
@@ -244,44 +321,44 @@ class TqWrapper:
             ],
         }
 
-    def get_stock_info(self, code: str, timeout: int = 10000) -> dict:
-        return self._call_no_retry(lambda: self._lib.GetSTOCKInStr(self._run_id, _b(code), timeout))
+    # ======== 个股信息 ========
 
-    def get_market_snapshot(self, code: str, fieldList: list | None = None, timeout: int = 60000) -> dict:
-        return self._call_no_retry(lambda: self._lib.GetREPORTInStr(self._run_id, _b(code), timeout))
+    def get_stock_info(self, code: str, timeout: int = 10000) -> dict:
+        return self._rpc({"type": 2, "stock_code": code}, timeout)
 
     def get_more_info(self, code: str, timeout: int = 10000) -> dict:
-        return self._call_no_retry(lambda: self._lib.GetMoreInfoInStr(self._run_id, _b(code), timeout))
+        return self._rpc({"type": 20, "stock_code": code}, timeout)
 
     def get_relation(self, code: str, timeout: int = 10000) -> dict:
-        return self._call_no_retry(lambda: self._lib.GetGPBlockInStr(self._run_id, _b(code), timeout))
+        return self._rpc({"type": 23, "stock_code": code}, timeout)
+
+    def get_cb_info(self, code: str, timeout: int = 60000) -> dict:
+        """可转债基础信息（官方对应 get_kzz_info）"""
+        return self._rpc({"type": 8, "stock_code": code}, timeout)
+
+    def get_ipo_info(self, ipo_type: int, ipo_date: int, timeout: int = 10000) -> dict:
+        return self._rpc({"type": 9, "ipo_type": ipo_type, "ipo_date": ipo_date}, timeout)
 
     def get_gb_info(self, stock_code: str, date_list: list | None = None, count: int = 1, timeout: int = 10000) -> dict:
-        payload = {"stock_code": stock_code, "date_list": date_list or [], "count": count}
-        json_str = json.dumps(payload, ensure_ascii=False)
-        return self._call_no_retry(lambda: self._lib.GetGbInfoInStr(self._run_id, _b(json_str), timeout))
+        return self._rpc({
+            "type": 21,
+            "stock_code": stock_code,
+            "date_list": date_list or [],
+            "count": count,
+            "gb_type": 0,
+        }, timeout)
 
-    def refresh_cache(self, timeout: int = 60000) -> dict:
-        return self._call_no_retry(lambda: self._lib.ReFreshCacheAll(self._run_id, timeout))
-
-    def refresh_kline(self, codes: list[str], period: str, timeout: int = 60000) -> dict:
-        return self._call_no_retry(lambda: self._lib.ReFreshCacheKLine(self._run_id, _b(",".join(codes)), _b(period), timeout))
+    # ======== 专业数据（GetProDataInStr，type 必须是整数） ========
 
     def _prodata_multi(self, json_template: dict, stock_list: list, timeout: int = 10000) -> dict:
         results = {}
         for code in stock_list:
-            payload = json_template.copy()
+            payload = dict(json_template)
             payload["code"] = code
-            json_str = json.dumps(payload, ensure_ascii=False)
-            r = None
-            for attempt in range(3):
-                r = self._call_no_retry(lambda j=json_str: self._lib.GetProDataInStr(self._run_id, _b(j), timeout))
-                if r.get("ErrorId") == "0":
-                    break
-            if r is not None:
-                val = r.get("Value", r.get("Data"))
-                if val is not None:
-                    results[code] = val
+            r = self._rpc_pro(payload, timeout)
+            val = r.get("Value", r.get("Data"))
+            if val is not None:
+                results[code] = val
         return results
 
     def get_financial_data(self, stock_list: list, field_list: list, start_time: str, end_time: str,
@@ -291,115 +368,109 @@ class TqWrapper:
         if not end_time:
             from datetime import datetime
             end_time = datetime.now().strftime("%Y%m%d%H%M%S")
-        start_str = self._convert_time(start_time)
-        end_str = self._convert_time(end_time)
-        tmpl = {"id": self._run_id, "type": "1", "code": "",
-                "table_list": field_list, "start_time": start_str, "end_time": end_str, "report_type": report_type}
+        tmpl = {"type": 1, "table_list": field_list,
+                "start_time": self._convert_time(start_time),
+                "end_time": self._convert_time(end_time), "report_type": report_type}
         results = self._prodata_multi(tmpl, stock_list, timeout)
         return {"ErrorId": "0", "Data": results}
 
     def get_financial_data_by_date(self, stock_list: list, field_list: list, year: int, mmdd: int, timeout: int = 10000) -> dict:
         if not stock_list:
             return {"ErrorId": "-1", "Error": "stock_list is empty"}
-        tmpl = {"id": self._run_id, "type": "2", "code": "",
-                "table_list": field_list, "year": year, "mmdd": mmdd}
+        tmpl = {"type": 2, "table_list": field_list, "year": int(year), "mmdd": int(mmdd)}
         results = self._prodata_multi(tmpl, stock_list, timeout)
         return {"ErrorId": "0", "Data": results}
 
     def get_gpjy_value(self, stock_list: list, field_list: list, start_time: str, end_time: str, timeout: int = 10000) -> dict:
         if not stock_list:
             return {"ErrorId": "-1", "Error": "stock_list is empty"}
-        start_str = self._convert_time(start_time)
-        end_str = self._convert_time(end_time)
-        tmpl = {"id": self._run_id, "type": "3", "code": "",
-                "table_list": field_list, "start_time": start_str, "end_time": end_str}
+        tmpl = {"type": 3, "table_list": field_list,
+                "start_time": self._convert_time(start_time),
+                "end_time": self._convert_time(end_time)}
         results = self._prodata_multi(tmpl, stock_list, timeout)
         return {"ErrorId": "0", "Data": results}
 
     def get_gpjy_value_by_date(self, stock_list: list, field_list: list, year: int = 0, mmdd: int = 0, timeout: int = 10000) -> dict:
         if not stock_list:
             return {"ErrorId": "-1", "Error": "stock_list is empty"}
-        tmpl = {"id": self._run_id, "type": "3", "code": "",
-                "table_list": field_list, "year": year, "mmdd": mmdd}
-        date = _quarter_date(year, mmdd)
-        if date:
-            tmpl["date"] = date
+        tmpl = {"type": 4, "table_list": field_list, "year": int(year), "mmdd": int(mmdd)}
         results = self._prodata_multi(tmpl, stock_list, timeout)
         return {"ErrorId": "0", "Data": results}
 
     def get_bkjy_value(self, stock_list: list, field_list: list, start_time: str, end_time: str, timeout: int = 10000) -> dict:
         if not stock_list:
             return {"ErrorId": "-1", "Error": "stock_list is empty"}
-        start_str = self._convert_time(start_time)
-        end_str = self._convert_time(end_time)
-        tmpl = {"id": self._run_id, "type": "5", "code": "",
-                "table_list": field_list, "start_time": start_str, "end_time": end_str}
+        tmpl = {"type": 5, "table_list": field_list,
+                "start_time": self._convert_time(start_time),
+                "end_time": self._convert_time(end_time)}
         results = self._prodata_multi(tmpl, stock_list, timeout)
         return {"ErrorId": "0", "Data": results}
 
     def get_bkjy_value_by_date(self, stock_list: list, field_list: list, year: int = 0, mmdd: int = 0, timeout: int = 10000) -> dict:
         if not stock_list:
             return {"ErrorId": "-1", "Error": "stock_list is empty"}
-        tmpl = {"id": self._run_id, "type": "5", "code": "",
-                "table_list": field_list, "year": year, "mmdd": mmdd}
-        date = _quarter_date(year, mmdd)
-        if date:
-            tmpl["date"] = date
+        tmpl = {"type": 6, "table_list": field_list, "year": int(year), "mmdd": int(mmdd)}
         results = self._prodata_multi(tmpl, stock_list, timeout)
         return {"ErrorId": "0", "Data": results}
 
     def get_scjy_value(self, field_list: list, start_time: str, end_time: str, timeout: int = 10000) -> dict:
-        start_str = self._convert_time(start_time)
-        end_str = self._convert_time(end_time)
-        payload = {
-            "id": self._run_id, "type": "7", "code": "999999.SH",
-            "table_list": field_list, "start_time": start_str, "end_time": end_str
-        }
-        json_str = json.dumps(payload, ensure_ascii=False)
-        return self._call_no_retry(lambda: self._lib.GetProDataInStr(self._run_id, _b(json_str), timeout))
+        return self._rpc_pro({
+            "type": 7,
+            "code": "999999.SH",
+            "table_list": field_list,
+            "start_time": self._convert_time(start_time),
+            "end_time": self._convert_time(end_time),
+        }, timeout)
 
     def get_scjy_value_by_date(self, field_list: list, year: int, mmdd: int, timeout: int = 10000) -> dict:
-        payload = {
-            "id": self._run_id, "type": "8", "code": "999999.SH",
-            "table_list": field_list, "year": year, "mmdd": mmdd
-        }
-        json_str = json.dumps(payload, ensure_ascii=False)
-        return self._call_no_retry(lambda: self._lib.GetProDataInStr(self._run_id, _b(json_str), timeout))
+        return self._rpc_pro({
+            "type": 8,
+            "code": "999999.SH",
+            "table_list": field_list,
+            "year": int(year),
+            "mmdd": int(mmdd),
+        }, timeout)
 
     def get_gp_one_data(self, stock_list: list, field_list: list, timeout: int = 10000) -> dict:
         if not stock_list:
             return {"ErrorId": "-1", "Error": "stock_list is empty"}
-        tmpl = {"id": self._run_id, "type": "9", "code": "", "table_list": field_list}
+        tmpl = {"type": 9, "table_list": field_list}
         results = self._prodata_multi(tmpl, stock_list, timeout)
         return {"ErrorId": "0", "Data": results}
 
-    def send_user_block(self, stocks: list, block_code: str, block_name: str, op_type: int, timeout: int = 30) -> dict:
-        stocks_str = ",".join(stocks) if stocks else ""
-        return self._call_no_retry(lambda: self._lib.UserBlockControl(self._run_id, op_type, _b(stocks_str), _b(block_name), timeout))
+    # ======== 客户端交互 ========
+
+    def refresh_cache(self, timeout: int = 60000) -> dict:
+        return self._rpc({"type": 16, "market": "AG", "force": False}, timeout)
+
+    def refresh_kline(self, codes: list[str], period: str, timeout: int = 60000) -> dict:
+        return self._rpc({"type": 17, "stock_list": codes, "period": period}, timeout)
 
     def send_message(self, msg: str, timeout: int = 5000) -> dict:
-        return self._call_no_retry(lambda: self._lib.SetResToMain(self._run_id, self._run_mode, _b("MSG||" + msg), timeout))
+        return self._rpc_msg({"type": 2, "msg_str": msg}, timeout)
 
-    def get_cb_info(self, code: str, timeout: int = 10000) -> dict:
-        return self._call_no_retry(lambda: self._lib.GetCBINFOInStr(self._run_id, _b(code), timeout))
-
-    def get_ipo_info(self, ipo_type: int, ipo_date: int, timeout: int = 10000) -> dict:
-        return self._call_no_retry(lambda: self._lib.GetIPOINFOInStr(self._run_id, ipo_type, ipo_date, timeout))
-
-    def get_divid_factors(self, code: str, start_time: str, end_time: str, timeout: int = 10000) -> dict:
-        start_str = self._convert_time(start_time)
-        end_str = self._convert_time(end_time)
-        return self._call_no_retry(lambda: self._lib.GetCWDATAInStr(
-            self._run_id, _b(code), _b(start_str), _b(end_str), timeout))
+    def send_user_block(self, stocks: list, block_code: str, show: bool = False,
+                        timeout: int = 30000) -> dict:
+        """客户端添加自选股（modify_type=0 添加，=1 删除）"""
+        return self._rpc_msg({
+            "type": 1,
+            "modify_type": 0,
+            "block_code": block_code,
+            "stock_list": list(stocks or []),
+            "show": 1 if show else 0,
+        }, timeout)
 
     def get_user_block(self, timeout: int = 10000) -> dict:
-        return self._call_no_retry(lambda: self._lib.GetUserBlockInStr(self._run_id, timeout))
-
-    def set_res_to_main(self, data: str, timeout: int = 30000) -> dict:
-        return self._call_no_retry(lambda: self._lib.SetResToMain(self._run_id, self._run_mode, _b(data), timeout))
+        """用户自选股板块列表（官方对应 get_user_sector）"""
+        return self._rpc({"type": 19}, timeout)
 
     def user_block_control(self, op_type: int, block_code: str, block_name: str = "", timeout: int = 10000) -> dict:
-        return self._call_no_retry(lambda: self._lib.UserBlockControl(self._run_id, op_type, _b(block_code), _b(block_name), timeout))
+        """自定义板块操作：op_type 1=创建 2=删除 3=重命名 4=清空"""
+        type_map = {1: 11, 2: 12, 3: 13, 4: 14}
+        payload = {"type": type_map.get(op_type, 11), "block_code": block_code}
+        if op_type in (1, 3):
+            payload["block_name"] = block_name
+        return self._rpc_msg(payload, timeout)
 
     def create_sector(self, block_code: str, block_name: str, timeout: int = 10000) -> dict:
         return self.user_block_control(1, block_code, block_name, timeout)
