@@ -374,6 +374,17 @@ def test_sector_lifecycle(client):
         items = resp.get("Data") or []
         assert items and items[0].get("Code") == "600519.SH", f"板块成份股不对: {items}"
 
+        # del_user_block：从板块里删掉刚加的那只
+        resp = call_tool(client, "del_user_block",
+                         {"stocks": ["600519.SH"], "blockCode": code, "show": False})
+        assert resp.get("ErrorId") == "0", resp
+        assert "Error" in resp, f"文档声明的 Error 字段缺失: {resp}"
+        assert "Msg" not in resp, f"DLL 原始的 Msg 字段没有改名成 Error: {resp}"
+
+        resp = call_tool(client, "get_stock_list_in_sector",
+                         {"blockCode": code, "blockType": 1, "listType": 1})
+        assert not (resp.get("Data") or []), f"删除后仍有成份股: {resp}"
+
         resp = call_tool(client, "rename_sector",
                          {"blockCode": code, "blockName": "ZZ接口自检2"})
         assert resp.get("ErrorId") == "0", resp

@@ -409,6 +409,63 @@ class TqWrapper:
             "gb_type": 0,
         }, timeout)
 
+    def get_gb_info_by_date(self, stock_code: str, start_date: str, end_date: str,
+                            timeout: int = 60000) -> dict:
+        """按日期区间取股本变动（官方 get_gb_info_by_date，gb_type=1）。"""
+        return self._rpc({
+            "type": 21,
+            "stock_code": stock_code,
+            "start_date": self._convert_time(start_date),
+            "end_date": self._convert_time(end_date),
+            "gb_type": 1,
+        }, timeout)
+
+    # ======== 批量接口（官方 *_batch） ========
+
+    def _batch(self, type_id: int, stock_list: list, timeout: int = 60000) -> dict:
+        """批量查询：Value 是按股票代码索引的字典。
+
+        客户端支持"股票池业务分页"（``stock_batch_start_index`` /
+        ``has_more_stock_batch``），这里按官方 ``_call_stock_batch_json_all_pages``
+        的做法把所有批次合并到一个 Value 里。
+        """
+        if not stock_list:
+            return {"ErrorId": "-1", "Error": "stock_list is empty"}
+        start = 0
+        merged: dict = {}
+        last: dict = {}
+        while True:
+            page = self._rpc({
+                "type": type_id,
+                "stock_list": list(stock_list),
+                "stock_batch_start_index": start,
+            }, timeout)
+            last = page
+            value = page.get("Value")
+            if isinstance(value, dict):
+                merged.update(value)
+            if not page.get("StockBatchPaged") or not page.get("has_more_stock_batch"):
+                break
+            try:
+                next_index = int(page.get("next_stock_batch_index"))
+            except (TypeError, ValueError):
+                break
+            if next_index <= start:
+                break
+            start = next_index
+        out = dict(last)
+        out["Value"] = merged
+        return out
+
+    def get_market_snapshot_batch(self, stock_list: list, timeout: int = 60000) -> dict:
+        return self._batch(27, stock_list, timeout)
+
+    def get_stock_info_batch(self, stock_list: list, timeout: int = 60000) -> dict:
+        return self._batch(28, stock_list, timeout)
+
+    def get_more_info_batch(self, stock_list: list, timeout: int = 60000) -> dict:
+        return self._batch(29, stock_list, timeout)
+
     # ======== 专业数据（GetProDataInStr，type 必须是整数） ========
 
     def _prodata_multi(self, json_template: dict, stock_list: list, timeout: int = 10000) -> dict:
@@ -518,17 +575,29 @@ class TqWrapper:
     def send_user_block(self, stocks: list, block_code: str, show: bool = False,
                         timeout: int = 30000) -> dict:
         """客户端添加自选股（modify_type=0 添加，=1 删除）"""
+        return self._user_block(stocks, block_code, show, modify_type=0, timeout=timeout)
+
+    def del_user_block(self, stocks: list, block_code: str, show: bool = False,
+                       timeout: int = 30000) -> dict:
+        """客户端删除自选股（modify_type=1）"""
+        return self._user_block(stocks, block_code, show, modify_type=1, timeout=timeout)
+
+    def _user_block(self, stocks: list, block_code: str, show: bool, modify_type: int,
+                    timeout: int = 30000) -> dict:
         return self._rpc_msg({
             "type": 1,
-            "modify_type": 0,
+            "modify_type": modify_type,
             "block_code": block_code,
             "stock_list": list(stocks or []),
             "show": 1 if show else 0,
         }, timeout)
 
-    def get_user_block(self, timeout: int = 10000) -> dict:
-        """用户自选股板块列表（官方对应 get_user_sector）"""
-        return self._rpc({"type": 19}, timeout)
+    def get_user_block(self, block_bond: int = 0, timeout: int = 10000) -> dict:
+        """用户自选股板块列表（官方对应 get_user_sector）。"""
+        payload = {"type": 19}
+        if block_bond:
+            payload["block_bond"] = int(block_bond)
+        return self._rpc(payload, timeout)
 
     def user_block_control(self, op_type: int, block_code: str, block_name: str = "", timeout: int = 10000) -> dict:
         """自定义板块操作：op_type 1=创建 2=删除 3=重命名 4=清空"""
@@ -549,6 +618,102 @@ class TqWrapper:
 
     def clear_sector(self, block_code: str, timeout: int = 10000) -> dict:
         return self.user_block_control(4, block_code, "CLEAR", timeout)
+
+    # ======== 通达信公式（TdxFuncMain） ========
+
+    def formula_set_data_info(self, stock_code: str = "", stock_period: str = "1d",
+                              start_time: str = "", end_time: str = "", count: int = 0,
+                              dividend_type: int = 0, timeout: int = 600000) -> dict:
+        """设置公式用的K线数据（调用公式前必须先设置）。
+
+        官方 ``formula_set_data_info``：count=0 且没给起止时间时按 -1（全部）处理。
+        """
+        if count > 24000:
+            return {"ErrorId": "-1", "Error": "count 应小于 24000"}
+        if count == 0:
+            start_time = self._convert_time(start_time) if start_time else ""
+            end_time = self._convert_time(end_time) if end_time else ""
+            if not start_time and not end_time:
+                count = -1
+        if count < -2:
+            count = -2
+        return self._rpc_func({
+            "type": 1,
+            "stock_code": stock_code,
+            "stock_period": stock_period,
+            "start_time": start_time,
+            "end_time": end_time,
+            "count": count,
+            "dividend_type": int(dividend_type),
+        }, timeout)
+
+    def formula_get_data(self, timeout: int = 600000) -> dict:
+        """取回当前公式设置里的K线数据。"""
+        return self._rpc_func({"type": 2}, timeout)
+
+    @staticmethod
+    def _formula_args(formula_arg) -> list:
+        """公式参数：逗号分隔的纯数字字符串，最多 16 个（官方 process_tdx_formula_arg）。"""
+        if formula_arg is None:
+            return []
+        if isinstance(formula_arg, (list, tuple)):
+            items = list(formula_arg)
+        else:
+            items = str(formula_arg).split(",")
+        out = []
+        for item in items[:16]:
+            text = str(item).strip()
+            if not text:
+                out.append(None)
+                continue
+            try:
+                out.append(float(text))
+            except ValueError:
+                raise ValueError(f"公式参数 '{item}' 不是有效的数字")
+        return out
+
+    def formula_calc(self, formula_type: int, formula_name: str, formula_arg: str = "",
+                     xsflag: int = -1, timeout: int = 600000) -> dict:
+        """调用公式计算：formula_type 0=技术指标 1=条件选股 2=专家系统。"""
+        return self._rpc_func({
+            "type": 3,
+            "formula_type": int(formula_type),
+            "formula_name": formula_name,
+            "formula_arg": self._formula_args(formula_arg),
+            "xsflag": int(xsflag),
+        }, timeout)
+
+    def formula_get_all(self, formula_type: int = 0, timeout: int = 600000) -> dict:
+        """公式列表：formula_type 0=技术指标 1=条件选股 2=专家系统。"""
+        return self._rpc_func({"type": 5, "formula_type": int(formula_type)}, timeout)
+
+    def formula_run(self, formula_type: int, formula_name: str, formula_arg: str = "",
+                    xsflag: int = -1, stock_code: str = "", stock_period: str = "1d",
+                    start_time: str = "", end_time: str = "", count: int = 20,
+                    dividend_type: int = 1, timeout: int = 600000) -> dict:
+        """设置公式数据并调用公式（两步在同一条连接上完成）。
+
+        公式的数据设置保存在客户端的**连接**里：先 ``formula_set_data_info``
+        再 ``formula_calc``，两步之间必须用同一个 run_id，否则客户端报
+        ``no find formula setting``。本项目是多 worker 的连接池，所以这两步
+        必须放在同一个 worker 调用里完成。
+        """
+        setup = self.formula_set_data_info(stock_code=stock_code,
+                                           stock_period=stock_period,
+                                           start_time=start_time,
+                                           end_time=end_time,
+                                           count=count,
+                                           dividend_type=dividend_type,
+                                           timeout=timeout)
+        if str(setup.get("ErrorId", "0")) != "0":
+            return setup
+        calc = self.formula_calc(formula_type, formula_name, formula_arg, xsflag,
+                                 timeout=timeout)
+        if str(calc.get("ErrorId", "0")) != "0":
+            return calc
+        out = dict(calc)
+        out.setdefault("ErrorId", "0")
+        return out
 
     def health_check(self) -> bool:
         try:

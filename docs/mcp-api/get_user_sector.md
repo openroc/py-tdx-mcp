@@ -5,8 +5,14 @@
 ## 函数签名
 
 ```python
-def get_user_sector() -> List[Dict]
+def get_user_sector(block_bond: int = 0) -> List[Dict]
 ```
+
+## 参数
+
+| 参数 | 类型 | 必填 | 说明 |
+|------|------|------|------|
+| `block_bond` | `int` | 否 | 板块类别：0=股票、1=债券、2=主体，默认 0 |
 
 ## 示例
 

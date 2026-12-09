@@ -540,6 +540,35 @@ async def handle_mcp(request):
     })
 
 
+def _shape_user_sector(result: dict) -> dict:
+    """自选板块列表：Value 是 ``[{"Code": ..., "Name": ...}, ...]``。"""
+    if not isinstance(result, dict):
+        return {"ErrorId": "-1", "Error": "无效响应"}
+    if str(result.get("ErrorId", "0")) != "0":
+        return result
+    value = result.get("Value")
+    return {"ErrorId": "0", "Data": value if isinstance(value, list) else []}
+
+
+def _shape_batch(result: dict, field_list: list) -> dict:
+    """批量接口：Value 是 ``{代码: 记录}``，整理成 ``{ErrorId, Data: {代码: 记录}}``。"""
+    if not isinstance(result, dict):
+        return {"ErrorId": "-1", "Error": "无效响应"}
+    if str(result.get("ErrorId", "0")) != "0":
+        return result
+    value = result.get("Value")
+    data: dict = {}
+    if isinstance(value, dict):
+        for code, record in value.items():
+            if isinstance(record, dict) and field_list:
+                wanted = {str(f).lower() for f in field_list}
+                matched = {k: v for k, v in record.items() if k.lower() in wanted}
+                if matched:
+                    record = matched
+            data[code] = record
+    return {"ErrorId": "0", "Data": data}
+
+
 async def route_tool_call(pool: PoolManager, name: str, args: dict) -> dict:
     """将 MCP 工具调用路由到 TQ 方法"""
     # get_market_data
@@ -824,6 +853,82 @@ async def route_tool_call(pool: PoolManager, name: str, args: dict) -> dict:
     # get_relation
     if name == "get_relation":
         return await pool.submit("get_relation", args.get("stockCode", ""))
+
+    # get_user_sector - 用户自选板块列表
+    if name == "get_user_sector":
+        try:
+            block_bond = int(args.get("blockBond", 0) or 0)
+        except (TypeError, ValueError):
+            block_bond = 0
+        return _shape_user_sector(await pool.submit("get_user_block", block_bond))
+
+    # del_user_block - 从自选板块里删除成份股（modify_type=1）
+    if name == "del_user_block":
+        return _msg_to_error(await pool.submit("del_user_block",
+                                  list(args.get("stocks", []) or []),
+                                  args.get("blockCode", ""),
+                                  bool(args.get("show", False))))
+
+    # get_gb_info_by_date - 按日期区间取股本变动
+    if name == "get_gb_info_by_date":
+        stock_code = args.get("stockCode", "")
+        if not stock_code:
+            return {"ErrorId": ERR_INVALID_PARAM, "Error": "stockCode 不能为空"}
+        return await pool.submit("get_gb_info_by_date",
+                                  stock_code,
+                                  args.get("startDate", ""),
+                                  args.get("endDate", ""))
+
+    # get_market_snapshot_batch / get_stock_info_batch / get_more_info_batch
+    if name in ("get_market_snapshot_batch", "get_stock_info_batch", "get_more_info_batch"):
+        stock_list = list(args.get("stockList", []) or [])
+        if not stock_list:
+            return {"ErrorId": ERR_INVALID_PARAM, "Error": "stockList 不能为空"}
+        method = {
+            "get_market_snapshot_batch": "get_market_snapshot_batch",
+            "get_stock_info_batch": "get_stock_info_batch",
+            "get_more_info_batch": "get_more_info_batch",
+        }[name]
+        return _shape_batch(await pool.submit(method, stock_list),
+                            args.get("fieldList", []))
+
+    # formula_zb / formula_xg / formula_exp - 调用通达信公式
+    # 公式数据设置状态保存在客户端连接里，而 worker 池是多连接的，
+    # 所以"设置公式数据"和"计算公式"必须放在同一次调用里（见 wrapper.formula_run）。
+    if name in ("formula_zb", "formula_xg", "formula_exp"):
+        formula_type = {"formula_zb": 0, "formula_xg": 1, "formula_exp": 2}[name]
+        try:
+            count = int(args.get("count", 20))
+        except (TypeError, ValueError):
+            count = 20
+        try:
+            dividend_type = int(args.get("dividendType", 1))
+        except (TypeError, ValueError):
+            dividend_type = 1
+        try:
+            xsflag = int(args.get("xsflag", -1))
+        except (TypeError, ValueError):
+            xsflag = -1
+        return await pool.submit("formula_run",
+                                  formula_type,
+                                  args.get("formulaName", ""),
+                                  args.get("formulaArg", ""),
+                                  xsflag,
+                                  args.get("stockCode", ""),
+                                  args.get("stockPeriod", "1d"),
+                                  args.get("startTime", ""),
+                                  args.get("endTime", ""),
+                                  count,
+                                  dividend_type,
+                                  _timeout=300)
+
+    # formula_get_all - 公式列表
+    if name == "formula_get_all":
+        try:
+            formula_type = int(args.get("formulaType", 0))
+        except (TypeError, ValueError):
+            formula_type = 0
+        return await pool.submit("formula_get_all", formula_type, _timeout=300)
 
     # get_gb_info
     # 文档：count 不能小于 1，且 date_list 的有效数据个数须不小于 count。

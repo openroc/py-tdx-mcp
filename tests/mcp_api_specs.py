@@ -376,12 +376,71 @@ SPECS: dict[str, Spec] = {
         "refresh_kline", "refresh_kline", {"stockList": ["688318.SH"], "period": "1d"}, "top",
         ["ErrorId", "Error", "run_id"],
     ),
+    # ---------------- 自选板块 / 股本 ----------------
+    "get_user_sector": _s(
+        "get_user_sector", "get_user_sector", {}, "data_item", ["Code", "Name"],
+        note="DLL 的 Value 是 [{Code, Name}]，MCP 层放在 Data",
+    ),
+    "del_user_block": _s(
+        "del_user_block", "del_user_block",
+        {"stocks": ["600519.SH"], "blockCode": "ZZAPITEST"}, "top",
+        ["ErrorId", "Error", "run_id"],
+        skip="有副作用（会改客户端自选板块），由 test_sector_lifecycle 统一覆盖",
+    ),
+    "get_gb_info_by_date": _s(
+        "get_gb_info_by_date", "get_gb_info_by_date",
+        {"stockCode": "688318.SH", "startDate": "20240101", "endDate": "20241231"},
+        "value_item", ["Date", "Zgb", "Ltgb"],
+        note="按区间取股本变动（gb_type=1）",
+    ),
+    # ---------------- 批量接口 ----------------
+    "get_market_snapshot_batch": _s(
+        "get_market_snapshot_batch", "get_market_snapshot_batch",
+        {"stockList": ["688318.SH", "000001.SZ"]}, "data_code",
+        ["LastClose", "Open", "Max", "Min", "Now", "Volume", "Amount", "Average"],
+        note="DLL 的 Value 是 {代码: 记录}，MCP 层放在 Data",
+    ),
+    "get_stock_info_batch": _s(
+        "get_stock_info_batch", "get_stock_info_batch",
+        {"stockList": ["688318.SH", "000001.SZ"]}, "data_code",
+        ["Name", "Unit", "MinPrice", "ActiveCapital", "BelongHS300", "HSStockKind"],
+        note="DLL 的 Value 是 {代码: 记录}，MCP 层放在 Data",
+    ),
+    "get_more_info_batch": _s(
+        "get_more_info_batch", "get_more_info_batch",
+        {"stockList": ["688318.SH", "000001.SZ"]}, "data_code",
+        ["MainBusiness", "SafeValue", "HqDate", "ZTPrice", "DTPrice", "Zsz"],
+        note="DLL 的 Value 是 {代码: 记录}，MCP 层放在 Data",
+    ),
+    # ---------------- 通达信公式 ----------------
+    "formula_zb": _s(
+        "formula_zb", "formula_zb",
+        {"formulaName": "MACD", "formulaArg": "12,26,9", "stockCode": "688318.SH",
+         "count": 20}, "value", ["DIF", "DEA", "MACD"],
+        note="MCP 把「设置公式数据」和「计算公式」合并成一次调用（数据设置状态在客户端连接里）",
+    ),
+    "formula_xg": _s(
+        "formula_xg", "formula_xg",
+        {"formulaName": "UPN", "formulaArg": "3", "stockCode": "688318.SH"},
+        "value", ["UP3"], empty_ok=True,
+        note="条件选股公式在客户端上可能不返回数据（Value 为空）",
+    ),
+    "formula_exp": _s(
+        "formula_exp", "formula_exp",
+        {"formulaName": "CCI", "formulaArg": "12", "stockCode": "688318.SH"},
+        "value", ["ENTERLONG", "EXITLONG"],
+        note="专家系统公式输出买卖信号",
+    ),
+    "formula_get_all": _s(
+        "formula_get_all", "formula_get_all", {"formulaType": 0}, "value_item",
+        ["acCode", "acName", "isSys"],
+    ),
 }
 
 #: 本地未实现的接口（README 标 ❌）：本项目定位为只读行情服务
 NOT_IMPLEMENTED = [
     "cancel_order_stock", "order_stock", "query_stock_orders", "query_stock_positions",
     "query_stock_asset", "stock_account", "send_bt_data", "send_warn", "send_file",
-    "download_file", "exe_to_tdx", "print_to_tdx", "get_kzz_info", "get_user_sector",
+    "download_file", "exe_to_tdx", "print_to_tdx",
     "get_subscribe_hq_stock_list", "subscribe_hq", "unsubscribe_hq", "get_trackzs_etf_info",
 ]
