@@ -711,7 +711,8 @@ def _shape_batch(result: dict, field_list: list) -> dict:
     """批量接口：Value 是 ``{代码: 记录}``，整理成 ``{ErrorId, Data: {代码: 记录}}``。"""
     if not isinstance(result, dict):
         return {"ErrorId": "-1", "Error": "无效响应"}
-    if str(result.get("ErrorId", "0")) != "0":
+    error_id = str(result.get("ErrorId", "0") or "0")
+    if error_id not in ("0", "19"):
         return result
     value = result.get("Value")
     data: dict = {}
@@ -723,6 +724,12 @@ def _shape_batch(result: dict, field_list: list) -> dict:
                 if matched:
                     record = matched
             data[code] = record
+    if error_id == "19":
+        # 官方语义：数据过大，无法完全返回（已合并能取到的部分）。
+        # 保留上游 ErrorId=19 让调用方知道数据被截断，但部分数据仍按
+        # 成功形状放在 Data 里，不要因为是"部分成功"就丢掉已取到的数据。
+        return {"ErrorId": "19", "Data": data,
+                "Error": "数据过大，返回结果不完整（已返回可取到的部分）"}
     return {"ErrorId": "0", "Data": data}
 
 

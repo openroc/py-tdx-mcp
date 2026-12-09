@@ -433,6 +433,11 @@ class TqWrapper:
         客户端支持"股票池业务分页"（``stock_batch_start_index`` /
         ``has_more_stock_batch``），这里按官方 ``_call_stock_batch_json_all_pages``
         的做法把所有批次合并到一个 Value 里。
+
+        ``ErrorId=19`` 是官方的"数据过大，无法完全返回"：合并已取到的部分后
+        **停止翻页并保留 ErrorId=19**（官方 ``_call_stock_batch_json_all_pages``
+        里对 19 的专门分支）。不保留的话，最后一页的 ErrorId 会把"数据被截断"
+        盖成"成功"，调用方拿到一份不完整的数据却以为拿全了。
         """
         if not stock_list:
             return {"ErrorId": "-1", "Error": "stock_list is empty"}
@@ -455,6 +460,10 @@ class TqWrapper:
                     else:
                         merged[code] = record
             if not page.get("StockBatchPaged") or not page.get("has_more_stock_batch"):
+                break
+            error_id = str(page.get("ErrorId", "0") or "0")
+            if error_id == "19":
+                # 数据过大，无法完全返回：到这儿为止，已合并的部分保留
                 break
             try:
                 next_index = int(page.get("next_stock_batch_index"))
