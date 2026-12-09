@@ -303,6 +303,7 @@ C 的 `main.py` 里只有 4 个工具走了 `_normalize_response`（`get_stock_l
 | 33 | 监控判断"客户端是否启动成功"用的是 **10 秒陈旧缓存**（缓存里存的是启动**之前**的 `False`）→ 必然误判启动失败 → 走备选方案又启动一个客户端实例 → 两个实例抢同一个 TQ 会话 → 所有 `run_id` 失效（实测 2026-12-09 13:27） | 启动后改用**新鲜检测**（`_check_running_fresh` / `_wait_running`，最多等 12s 确认进程真的出现） |
 | 34 | 三处裸 `except:`（`_parse` / `_cleanup_conn_file` / `health_check`）会连 `KeyboardInterrupt`、`SystemExit` 一起吞掉 | 改为精确捕获（`ValueError, TypeError` / `OSError` / `Exception`） |
 | 35 | 结果/日志/初始化上报的收取用 `run_in_executor(mp_queue.get)`：阻塞的 get **一直占着默认线程池的线程**（每 0.5s 换一次），`process.join()`、监控的 PowerShell 调用都得排在后面；核数少时线程池容易被占满，每个结果还要多一次"executor → 事件循环"往返 | 新增 `QueueBridge`：**常驻读线程**（专用守护线程阻塞在 `mp.Queue.get`）+ `asyncio.Queue` 桥接（`call_soon_threadsafe` 投递），事件循环侧直接 await；池停止时读线程一并退出，不留悬挂线程 |
+| 36 | 批量分页没对齐官方 `ErrorId=19`（"数据过大，无法完全返回"）语义：遇 19 仍继续翻页，且最终 ErrorId 取自最后一页 → 数据被截断却被报成"成功" | `_batch` 命中 19 即停止翻页并保留 `ErrorId=19`；`_shape_batch` 对 19 仍按成功形状把已取到的部分放进 `Data`，并附"返回结果不完整"说明 |
 
 ### 实测验证（真实 DLL：`S:\win-apps\new_tdx_mock\PYPlugins\TPythClient.dll`）
 

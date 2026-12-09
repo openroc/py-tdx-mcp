@@ -153,12 +153,13 @@
 | `tests/test_security_config.py` | 23 | `send_file` 目录白名单（越界 / `..` 穿越被挡）；`TDX_PORT` / worker 数量的非法值给可读报错而不是裸栈；监听地址判定 |
 | `tests/test_pool_dispatch.py` + `tests/test_monitor_start.py` | 6 | 池的任务投递：投递失败不再泄漏 pending/计数，投递到死 worker 会换一个重投；客户端启动判据不再用 10 秒陈旧缓存（否则会重复启动第二个客户端实例） |
 | `tests/test_queue_bridge.py` | 5 | 常驻读线程 + `asyncio.Queue` 桥接：结果能在**默认线程池被占满**时依然立刻送达（旧实现要等 2s 才送达，实测），池停止后不留悬挂读线程 |
+| `tests/test_batch_errorid19.py` | 6 | 批量分页对齐官方 `ErrorId=19`（"数据过大，无法完全返回"）：遇 19 停止翻页并保留 ErrorId，部分数据仍按成功形状返回，不被报成"成功" |
 
 ```bash
-python -m pytest tests -q        # 255 passed, 11 skipped
+python -m pytest tests -q        # 262 passed, 11 skipped
 ```
 
-> 基线是 `191 passed, 11 skipped`；本轮新增 64 条（7 + 23 + 23 + 6 + 5）。
+> 基线是 `191 passed, 11 skipped`；本轮新增 71 条（7 + 23 + 23 + 6 + 5 + 6 + 1）。
 
 ## 复现
 
