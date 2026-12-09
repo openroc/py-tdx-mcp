@@ -159,20 +159,22 @@ curl -s -X POST http://localhost:3100/mcp \
 
 ---
 
-## 工具清单（33 个）
+## 工具清单（43 个）
 
 ### 行情 / K 线
 
 | 工具 | 说明 | 必填参数 |
 |------|------|----------|
-| `get_market_data` | K 线历史行情（支持日/周/月/年线、复权、字段筛选） | `stockList`, `period` |
+| `get_market_data` | K 线历史行情（支持日/周/月/年线、复权、字段筛选、`fillData` 补空缺） | `stockList`, `period` |
 | `price_df` | K 线 DataFrame 形式（含日期索引） | `stockList`, `period` |
 | `get_market_snapshot` | 实时行情快照 | `stockCode` |
+| `get_market_snapshot_batch` | 批量行情快照（一次请求多只） | `stockList` |
 | `get_market_updown_count` | 市场整体涨跌家数（沪/深/京） | — |
 | `get_trading_calendar` | 交易日历 | `market`, `startTime`, `endTime` |
 | `get_trading_dates` | 交易日列表（`count` 返回最近的 N 个） | `market` |
 | `get_divid_factors` | 分红配送（Bonus/AllotPrice/ShareBonus/Allotment） | `stockCode` |
-| `get_gb_info` | 股本数据 | `stockCode`, `dateList`, `count` |
+| `get_gb_info` | 股本数据（按日期列表） | `stockCode`, `dateList`, `count` |
+| `get_gb_info_by_date` | 股本数据（按日期区间） | `stockCode`, `startDate`, `endDate` |
 
 ### 证券 / 板块列表
 
@@ -182,7 +184,9 @@ curl -s -X POST http://localhost:3100/mcp \
 | `get_stock_list_in_sector` | 指定板块的成份股 | `blockCode`, `listType` |
 | `get_sector_list` | A 股全部板块代码列表 | — |
 | `get_stock_info` | 证券基本信息 | `stockCode` |
+| `get_stock_info_batch` | 批量证券基本信息 | `stockList` |
 | `get_more_info` | 股票扩展信息（82 个字段，可按 `fieldList` 筛选） | `stockCode` |
+| `get_more_info_batch` | 批量股票扩展信息 | `stockList` |
 | `get_relation` | 股票所属板块 | `stockCode` |
 | `get_cb_info` | 可转债基础信息 | `stockCode` |
 | `get_ipo_info` | 新股/新债申购 | `ipoType`, `ipoDate` |
@@ -206,13 +210,28 @@ curl -s -X POST http://localhost:3100/mcp \
 | 工具 | 说明 | 必填参数 |
 |------|------|----------|
 | `send_user_block` | 写入自选股到指定板块 | `stocks`, `blockCode` |
+| `del_user_block` | 从自选板块删除成份股 | `stocks`, `blockCode` |
+| `get_user_sector` | 用户自选板块列表 | — |
 | `create_sector` | 创建自定义板块 | `blockCode`, `blockName` |
 | `rename_sector` | 重命名自定义板块 | `blockCode`, `blockName` |
 | `clear_sector` | 清空自定义板块成份股 | `blockCode` |
 | `delete_sector` | 删除自定义板块 | `blockCode` |
 | `send_message` | 在客户端弹出一条消息 | `message` |
-| `refresh_cache` | 刷新行情缓存（当前仅全量） | `market`, `force` |
+| `refresh_cache` | 刷新行情缓存（`market` 指定市场，`force` 强制刷新） | `market`, `force` |
 | `refresh_kline` | 刷新 K 线缓存 | `stockList`, `period` |
+
+### 通达信公式
+
+| 工具 | 说明 | 必填参数 |
+|------|------|----------|
+| `formula_zb` | 调用技术指标公式（如 MACD） | `formulaName`, `stockCode` |
+| `formula_xg` | 调用条件选股公式（如 UPN） | `formulaName`, `stockCode` |
+| `formula_exp` | 调用专家系统公式（如 CCI） | `formulaName`, `stockCode` |
+| `formula_get_all` | 公式清单（客户端已安装的公式） | — |
+
+> 公式族把"设置公式数据"和"计算公式"合并成一次调用：公式数据设置状态保存在
+> 客户端**连接**里，多 worker 的连接池无法跨调用保持，所以必须一次调用内完成两步。
+> 公式必须已在客户端里安装（`formula_get_all` 可查清单）。
 
 > 板块族与刷新族统一返回 `{ErrorId, Error, run_id}`（与上游文档一致）。
 >
@@ -315,7 +334,7 @@ HTTP POST /mcp
 ```bash
 # 全量单元 + 一致性用例
 python -m pytest tests -q
-# 132 passed, 6 skipped
+# 161 passed, 7 skipped
 
 # 只看逐接口一致性汇总表（需要服务在 3100 端口可用）
 python -m pytest tests/test_mcp_api_docs.py -q -s
@@ -386,11 +405,19 @@ dist\tdx-mcp.exe --port 3100
 
 ## 已知限制
 
-- **上游 18 个交易/委托类接口未实现**（`order_stock`、`query_stock_positions`、
+- **上游 16 个交易/委托类接口未实现**（`order_stock`、`query_stock_positions`、
   `stock_account`、`subscribe_hq` 等）——本项目定位为只读行情服务，且**刻意不暴露**
   这些工具（有用例断言它们不出现在 `tools/list` 里）。
+- **云端（TdxAiData）专有接口本地拿不到**：`get_minute_data`、`get_tick_data`、
+  `get_call_auction` 等属于官网云端服务的能力，本地客户端没有对应 DLL 导出。
+- **官网枚举比客户端多**（详见 [COMPARISON.md](docs/mcp-api/COMPARISON.md) §9.2）：
+  官网《常量枚举》列了 5 种复权类型（`none/front/back/front_ratio/back_ratio`）和
+  6 个云端周期（`5s/10s/15s/20s/fst/auc`，标注"云端公式计算有效"），**本地客户端只支持**
+  `none/front/back` 与 `1m/5m/10m/15m/30m/1h/1d/1w/1mon/1q/1y/45d`；传其它值本地直接
+  返回 `ErrorId:"-5"`，不会带着含义不明的默认行为去调客户端。
 - **`refresh_cache` 已在子进程里隔离**：刷新动作在新版 DLL 下可以成功（返回
   `Refresh Cache Success.`）；仍放在一次性子进程里执行，客户端异常也不会打伤 worker。
+  `market`（AG/HK/US…）与 `force`（无视 10 分钟冷却期）已按官方签名真正透传。
 - **分钟线（`1m`/`5m`/`15m`/`30m`/`1h`）取不到数据**：客户端**没有 L2 权限**时，
   新版 TQ DLL 明确返回 `ErrorId=5`「客户端没有L2权限，无法获取小于日线的数据，
   请获取L2权限后重启客户端再尝试」。日线及以上周期正常。旧版 DLL 在这种情况下

@@ -58,15 +58,18 @@ C 的归一化逻辑集中在 `main.py:_normalize_response` 与 `route_tool_call
 
 ## 2. 工具清单差异
 
-### 2.1 上游文档有、本地未实现（18 个）
+### 2.1 上游文档有、本地未实现（16 个）
 
 `cancel_order_stock`、`order_stock`、`query_stock_orders`、`query_stock_positions`、
 `query_stock_asset`、`stock_account`、`send_bt_data`、`send_warn`、`send_file`、
-`download_file`、`exe_to_tdx`、`print_to_tdx`、`get_kzz_info`、`get_user_sector`、
+`download_file`、`exe_to_tdx`、`print_to_tdx`、
 `get_subscribe_hq_stock_list`、`subscribe_hq`、`unsubscribe_hq`、`get_trackzs_etf_info`
 
 均为交易/委托/客户端交互类能力，本项目定位为**只读行情服务**，未实现。
 B（Node）同样未实现这些为 MCP 工具。
+
+> 2026-12-09 核对时从这份清单里划掉两个：`get_user_sector`（本地新增，见 §9.4）、
+> `get_kzz_info`（本地以 `get_cb_info` 承接，见 §9.3）。
 
 ### 2.2 B（Node）有、本地未实现（1 个）
 
@@ -74,15 +77,14 @@ B（Node）同样未实现这些为 MCP 工具。
 |------|------|------|
 | `download_financial_data` | 手动下载财务数据包（08:30）/股票数据包（19:30），`type: financial\|stock\|all`，`force: boolean` | 本地缺失后，`get_financial_data` / `get_gpjy_value` / `get_bkjy_value` / `get_scjy_value` 所依赖的数据包无法由 MCP 侧触发下载 |
 
-### 2.3 本地有、上游文档无（5 个）
+### 2.3 本地有、上游文档无（4 个）
 
 | 工具 | 说明 | 文档依据 |
 |------|------|----------|
 | `get_market_updown_count` | 市场整体涨跌家数 | `node-tdx-mcp/src/mcp/mcp-tools.ts` |
 | `price_df` | K 线 DataFrame 形式 | 同上 |
 | `get_trading_calendar` | 交易日历（`get_trading_dates` 的别名形态） | 同上 |
-| `get_cb_info` | 可转债基础信息 | 同上 |
-| `get_divid_factors` 之外的 `send_user_block` 语义 | — | 见 §4 |
+| `get_cb_info` | 可转债基础信息（对应官网 `get_kzz_info`，见 §9.3） | 同上 |
 
 ---
 
@@ -256,8 +258,8 @@ C 的 `main.py` 里只有 4 个工具走了 `_normalize_response`（`get_stock_l
 | 8 | `get_market_data` 的 `period` 未校验 | 路由层校验文档支持的 12 种周期，非法值返回 `ErrorId:"-5"` |
 | 9 | `get_market_data` 全部失败仍返回 `ErrorId:"0"` | 全部失败返回 `ErrorId:"-7"` + `Errors`；部分失败附 `Errors` 字段（与 B 一致） |
 | 10 | `refresh_kline` 的 `period` 枚举与 DLL 支持集不符 | schema 收窄为 `1d/1m/5m`，路由层校验，非法值返回 `ErrorId:"-5"` |
-| 11 | `refresh_cache` 缺 `market`/`force` 参数 | schema 补充两参数并注明"TQ DLL 仅支持全量刷新，参数被忽略" |
-| 12 | `get_market_data` 的 `fillData` 静默失效 | schema 注明"TQ DLL 不支持向后填充，传入将被忽略" |
+| 11 | `refresh_cache` 缺 `market`/`force` 参数 | schema 补充两参数（2026-12-09 起按官方签名**真正透传**，`market` 指定市场、`force` 无视 10 分钟冷却期；隔离子进程一并带上） |
+| 12 | `get_market_data` 的 `fillData` 静默失效 | schema 补充说明（2026-12-09 起按传入值**真正透传**给客户端，客户端接受该键） |
 | 13 | `get_scjy_value(_by_date)` 返回里残留 `run_id` | 新增 `_strip_run_id()`（与 B 一致） |
 | 14 | `_filter_fields` / `_extract_dates` 按错误的"记录数组"结构实现 | 依据实测（K 线为**平铺字段字典**）重写，三种形态均兼容，见 §3.6 |
 
@@ -396,5 +398,90 @@ mock 客户端于 2026/12/9 09:20 升级了 `PYPlugins\TPythClient.dll`（同刻
 
 官方新版参考代码位于 `S:\win-apps\new_tdx_mock\PYPlugins\user\tqcenter.py`（与 `sys/` 内容相同），
 是本次协议与载荷的唯一权威来源。
+
+---
+
+## 9. 官网文档核对与接口补齐（2026-12-09）
+
+### 9.1 核对范围与结论
+
+以官网《通达信量化平台文档》快照（2026-12-09）为基准，逐条比对了本项目已实现的
+**33 个接口**的入参与出参：
+
+- 入参：除下文 §9.3 的三处外，已实现接口的参数名、必填性、默认值与官网一致
+  （本项目用驼峰参数名，路由同时接受官网的蛇形写法，见 §1.1）。
+- 出参：已实现接口的返回字段与官网一致（结构差异见 §4）。
+
+结论：**已实现接口的入参/出参无实质变更**，缺口集中在"官网有、本地没有"的接口，
+以及"声明了但没生效"的参数（本节 §9.3 / §9.4）。
+
+### 9.2 枚举差异：官网列举 vs 客户端实际支持
+
+官网《常量枚举》页（<https://help.tdx.com.cn/quant/docs/markdown/Dict.html>）枚举了一部分
+**云端服务**的取值，本地客户端并不接受。本项目按"客户端实际支持"收敛，并在 schema /
+路由层显式拒绝，避免调用方拿到含义不明的默认行为。
+
+| 枚举 | 官网列举 | 客户端实际支持 | 处理 |
+|------|----------|----------------|------|
+| `dividend_type` | `none` / `front` / `back` / `front_ratio`（等比前复权）/ `back_ratio`（等比后复权） | 只有 `none` / `front` / `back` | 只接受前 3 个；传 `front_ratio`/`back_ratio` 客户端报 `ErrorId=5 dividend_type error`，本地直接返回 `ErrorId:"-5"` |
+| `period` | 10 个：`1m`/`5m`/`15m`/`30m`/`1h`/`1d`/`1w`/`1mon`/`1q`/`1y`，另有 6 个标注"云端公式计算有效"：`5s`/`10s`/`15s`/`20s`/`fst`/`auc` | 12 个：官网那 10 个 + `10m` + `45d`；**不接受**那 6 个云端周期 | 本地枚举 = 客户端支持集；云端周期在路由层就以 `ErrorId:"-5"`（周期格式错误）拒绝 |
+| `market`（`refresh_cache`） | `AG`/`HK`/`US`/`QH`/`QQ`/`NQ`/`ZZ`/`OF`/`ZS`/`OJ` | 接受并按官方签名透传 | 见 §9.3 |
+
+> 官网《常量枚举》里其它几族（`order_type` 下单方向、`price_type` 委托价类型、
+> `Status` 委托状态、`domain` 沪深京市场/板块/分类域）都属于**交易与云端选股**能力，
+> 本地没有对应实现，见 §2.1 与 §9.6。
+
+### 9.3 本轮修复的三处"声明了但没生效"
+
+| 接口 | 现象 | 修复 |
+|------|------|------|
+| `refresh_cache(market, force)` | schema 要求传这两个参数，路由却丢弃、封装里硬编码 `market="AG"`/`force=False` | 按官方签名真正透传（隔离子进程一并带上）；`force=True` 时无视 10 分钟冷却期 |
+| `get_market_data(fill_data)` | 官方 `get_market_data` 有 `fill_data`（多股取 K 线时向后填充空缺），客户端接受该键，本地只声明没传 | 按传入值透传 |
+| `get_cb_info(field_list)` | 官网对应 `get_kzz_info(stock_code, field_list)`；本地工具无 `fieldList`，返回的是 `Value` 列表而非记录本身 | 返回一条**扁平记录**（与官网 `tqcenter` 同形状）并支持字段筛选；工具名沿用 Node 版的 `get_cb_info` |
+
+### 9.4 本轮新增的 10 个接口
+
+| MCP 工具 | 官网接口 | DLL 载荷 |
+|-----------|----------|-----------|
+| `get_user_sector` | `get_user_sector(block_bond)` | `GetTdxDataStr` type=19（`block_bond`：0=股票 1=债券 2=主体） |
+| `del_user_block` | `del_user_block(block_code, stocks, show)` | `SetMsgToMain` type=1 `modify_type=1` |
+| `get_gb_info_by_date` | `get_gb_info_by_date(stock_code, start_date, end_date)` | `GetTdxDataStr` type=21 `gb_type=1`（按区间取股本变动） |
+| `get_market_snapshot_batch` | 同名 | `GetTdxDataStr` type=27 |
+| `get_stock_info_batch` | 同名 | `GetTdxDataStr` type=28 |
+| `get_more_info_batch` | 同名 | `GetTdxDataStr` type=29 |
+| `formula_zb` | `formula_zb(formula_name, formula_arg, xsflag)` | `TdxFuncMain` type=3（技术指标） |
+| `formula_xg` | `formula_xg(...)` | `TdxFuncMain` type=3（条件选股） |
+| `formula_exp` | `formula_exp(...)` | `TdxFuncMain` type=3（专家系统） |
+| `formula_get_all` | `formula_get_all(formula_type)` | `TdxFuncMain` type=5（公式清单） |
+
+两点实现说明：
+
+- **公式族必须"先设数据再计算"**，而数据设置状态保存在客户端**连接**里；本项目是多
+  worker 的连接池，跨调用会落到另一条连接上，客户端只会回 `no find formula setting`。
+  因此 `formula_*` 把"设置公式数据"（`TdxFuncMain` type=1）与"计算公式"（type=3）
+  合并成**同一次 worker 调用**（`wrapper.formula_run`），并因此比官网多出
+  `stockCode` / `stockPeriod` / `count` / `dividendType` 等取数参数。
+- **批量族**（type=27/28/29）的返回值是 `{代码: 记录}` 字典，响应里还带
+  `StockBatchPaged` / `has_more_stock_batch` / `next_stock_batch_index`；客户端的
+  "股票池业务分页"已按官方做法合并，MCP 层统一整理成 `{ErrorId, Data: {代码: 记录}}`。
+
+### 9.5 客户端自带 MCP 桥（127.0.0.1:17709）
+
+新版客户端（`TdxW.exe`）自己监听了一个 HTTP 桥：`http://127.0.0.1:17709/`，
+请求体是 `{"method": ..., "params": ...}`，白名单约 55 个 `tqcenter` 方法。
+它**不需要 DLL、不需要 worker 池**，可以直接调起客户端里的方法。
+
+- 它印证了本项目用的载荷与官方 `tqcenter.py` 一致（两边结果一致）。
+- 其中 `tqserver` / `TdxAiData` 的专有函数（`get_minute_data`、`get_tick_data`、
+  `get_call_auction` 等）属于**云端**能力，本地客户端侧没有对应实现，
+  通过该桥调用同样拿不到。
+
+### 9.6 仍未实现 / 本地不可用
+
+| 接口 | 原因 |
+|------|------|
+| 16 个交易/委托类接口（§2.1） | 本项目定位为只读行情服务，刻意不暴露 |
+| `get_minute_data` / `get_tick_data` / `get_call_auction` 等 | 官网云端（TdxAiData）能力，本地客户端无对应实现 |
+| 分钟线（`1m`/`5m`/…）数据 | 客户端**没有 L2 权限**，DLL 明确返回 `ErrorId=5`；需要给客户端开 L2 后重启客户端 |
 
 
