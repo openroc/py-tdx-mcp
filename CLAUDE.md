@@ -157,6 +157,11 @@ HTTP POST /mcp → handle_mcp() → route_tool_call()
 - Anything that blocks (PowerShell/subprocess in `monitor.py`, `process.join()` in `pool.py`) must run through
   `loop.run_in_executor(...)`. `monitor.is_running_cached()`, `monitor.kill_tdxw_async()` and
   `monitor._ensure_shortcut_async()` are the async wrappers; the raw sync methods must not be awaited directly.
+- **但 mp.Queue 的收取不走 executor**：`pool.QueueBridge` 用专用守护线程阻塞在 `mp.Queue.get()` 上，
+  取到数据后 `loop.call_soon_threadsafe` 塞进 `asyncio.Queue`，事件循环侧直接 await。
+  原因：阻塞 get 会**一直占着默认线程池的线程**（原先每 0.5s 换一次），`process.join()`、PowerShell 调用
+  都得排在后面，核数少时线程池会被占满；实测线程池占满时旧实现的结果送达要等 2.0s，改造后立即送达。
+  池停止时读线程必须一并退出（`stop()` 里先取消消费任务再停读线程），否则会留下悬挂线程。
 
 **PowerShell scripts:**
 - Build them with **string concatenation, never `.format()`/f-string**. PowerShell is full of `{ }`
