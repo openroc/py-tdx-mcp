@@ -300,6 +300,7 @@ C 的 `main.py` 里只有 4 个工具走了 `_normalize_response`（`get_stock_l
 | 30 | `TDX_PORT=abc` / `TDX_PORT=3100,` 直接抛裸 `ValueError` 栈崩在启动阶段；`TDX_MIN_WORKERS=abc` 同理 | 端口/worker 数量改为可读报错（`SystemExit` 带原因）或回落到默认值 |
 | 31 | 池投递失败（worker 的队列已关闭）时任务悬在 `_pending` 里、任务计数不归零 → 池误判"还有在途任务"（不缩容、误判过载），调用方还要白等到超时 | `pool.py` 的 `submit()`：投递失败立即清理 pending/计数并回 `ErrorId:"-1"`；worker 在"选中 → 投递"之间死掉时换一个就绪 worker 重投 |
 | 32 | "没有就绪的 worker"只有一句 `No alive worker available`，看不出是"worker 死了"还是"还没初始化完" | 报错带上存活数与"未完成 TQ 初始化"的说明；任务计数归零时删掉 key（不留 `{"wid": 0}` 幽灵计数） |
+| 33 | 监控判断"客户端是否启动成功"用的是 **10 秒陈旧缓存**（缓存里存的是启动**之前**的 `False`）→ 必然误判启动失败 → 走备选方案又启动一个客户端实例 → 两个实例抢同一个 TQ 会话 → 所有 `run_id` 失效（实测 2026-12-09 13:27） | 启动后改用**新鲜检测**（`_check_running_fresh` / `_wait_running`，最多等 12s 确认进程真的出现） |
 
 ### 实测验证（真实 DLL：`S:\win-apps\new_tdx_mock\PYPlugins\TPythClient.dll`）
 

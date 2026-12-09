@@ -447,6 +447,12 @@ dist\tdx-mcp.exe --port 3100
 
 ## 已知限制
 
+- **多个服务实例共享同一个 TdxW 客户端时，一个实例的"重启客户端"会打断另一个**：
+  客户端被重启后，旧 `run_id` 全部失效（实测报 `run_id：166不存在` / `sever no return`），
+  受影响实例要等自己的健康检查重建工作池才能恢复（约 1 个检查周期 + 重建时间）。
+  客户端重启有节流（≥10 分钟一次、≤3 次/小时），但跨实例不共享节流状态。
+  **建议**：同一台机器上只跑一个服务实例；确实要跑多个时，关掉其中一个的监控
+  （不配置 `TDX_TDXW_PATH`）或接受偶发的重建窗口。
 - **上游 13 个接口未实现**，分三类（有用例断言它们不出现在 `tools/list` 里）：
   - 交易/委托类 6 个（`order_stock`、`cancel_order_stock`、`query_stock_orders`、
     `query_stock_positions`、`query_stock_asset`、`stock_account`）——本项目定位为

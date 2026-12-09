@@ -10,6 +10,7 @@ from pathlib import Path
 
 CHECK_INTERVAL = 5            # 进程检查间隔（秒）
 POST_START_WAIT = 3           # 启动 tdxw 后等待窗口出现的时间（秒）
+POST_START_VERIFY = 12        # 启动后确认进程真的出现（最多等多久，秒）
 START_COOLDOWN = 15           # 启动冷却（秒）
 LOGIN_RETRY_COOLDOWN = 15     # GUI 登录重试冷却（秒）
 GUI_LOGIN_TIMEOUT = 30        # 每次登录尝试等待窗口的最长时间（秒）
@@ -115,6 +116,30 @@ class TdxMonitor:
         self._running_state = await loop.run_in_executor(None, self._is_running)
         self._running_state_time = time.time()
         return self._running_state
+
+    async def _check_running_fresh(self) -> bool:
+        """进程检测（**不走缓存**）。
+
+        用于"刚启动完，确认是不是真的起来了"：缓存里存的是启动**之前**的结果
+        （10s 内有效），拿它判断启动结果必然失败 → 误报"启动失败" →
+        接着走备选方案又启动一个客户端实例（实测 2026-12-09 13:27 就是这样：
+        快捷方式其实把客户端拉起来了，监控却判失败并再启了一个）。
+        """
+        loop = asyncio.get_event_loop()
+        running = await loop.run_in_executor(None, self._is_running)
+        self._running_state = running
+        self._running_state_time = time.time()
+        return running
+
+    async def _wait_running(self, timeout: float = POST_START_VERIFY) -> bool:
+        """等待客户端进程出现（每次都用新鲜检测，不用缓存）。"""
+        deadline = time.monotonic() + timeout
+        while True:
+            if await self._check_running_fresh():
+                return True
+            if time.monotonic() >= deadline:
+                return False
+            await asyncio.sleep(2.0)
 
     def kill_tdxw(self) -> bool:
         """强制结束 tdxw.exe 进程（进程还在但 TQ 已死时使用）。
@@ -233,11 +258,11 @@ class TdxMonitor:
                     creationflags=subprocess.CREATE_NO_WINDOW,
                 )
                 await asyncio.sleep(POST_START_WAIT)
-                if await self.is_running_cached():
+                if await self._wait_running(POST_START_VERIFY):
                     self.logger.info("TdxW.exe 已启动（快捷方式）")
                     started = True
                 else:
-                    self.logger.warning("快捷方式启动失败，尝试备选方案")
+                    self.logger.warning("快捷方式启动后仍未检测到进程，尝试备选方案")
             except Exception as e:
                 self.logger.warning("快捷方式启动异常: %s", e)
 
@@ -251,7 +276,7 @@ class TdxMonitor:
                     creationflags=subprocess.CREATE_NO_WINDOW,
                 )
                 await asyncio.sleep(POST_START_WAIT)
-                if await self.is_running_cached():
+                if await self._wait_running(POST_START_VERIFY):
                     self.logger.info("TdxW.exe 已启动（直接启动）")
                     started = True
                 else:
