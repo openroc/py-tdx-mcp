@@ -298,6 +298,8 @@ C 的 `main.py` 里只有 4 个工具走了 `_normalize_response`（`get_stock_l
 | 28 | 默认监听 `0.0.0.0` + 无鉴权，组合起来等于"谁能连上就能用全部工具"（含 `send_file` 读取本机文件），且启动时没有任何提示 | 启动时检测"无 `MCP_AUTH_TOKEN` + 非本机监听"并打印警告；README 补安全提示 |
 | 29 | `send_file` 的 `filePath` 无任何限制 | 新增可选目录白名单 `TDX_SEND_FILE_ROOTS`（`;` 分隔）；**默认不配置 = 不限制**（保持历史行为），配置后越界（含 `..` 穿越）回 `ErrorId:"-5"` |
 | 30 | `TDX_PORT=abc` / `TDX_PORT=3100,` 直接抛裸 `ValueError` 栈崩在启动阶段；`TDX_MIN_WORKERS=abc` 同理 | 端口/worker 数量改为可读报错（`SystemExit` 带原因）或回落到默认值 |
+| 31 | 池投递失败（worker 的队列已关闭）时任务悬在 `_pending` 里、任务计数不归零 → 池误判"还有在途任务"（不缩容、误判过载），调用方还要白等到超时 | `pool.py` 的 `submit()`：投递失败立即清理 pending/计数并回 `ErrorId:"-1"`；worker 在"选中 → 投递"之间死掉时换一个就绪 worker 重投 |
+| 32 | "没有就绪的 worker"只有一句 `No alive worker available`，看不出是"worker 死了"还是"还没初始化完" | 报错带上存活数与"未完成 TQ 初始化"的说明；任务计数归零时删掉 key（不留 `{"wid": 0}` 幽灵计数） |
 
 ### 实测验证（真实 DLL：`S:\win-apps\new_tdx_mock\PYPlugins\TPythClient.dll`）
 

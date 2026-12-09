@@ -429,7 +429,9 @@ class PoolManager:
         try:
             while True:
                 q.get_nowait()
-        except:
+        except queue.Empty:
+            pass
+        except Exception:
             pass
 
     async def _add_worker(self) -> int | None:
@@ -561,6 +563,14 @@ class PoolManager:
                 return False
             await asyncio.sleep(0.1)
 
+    def _dec_worker_count(self, wid: int):
+        """任务计数 -1；归零时删掉这个 key（不留下 {"wid": 0} 的幽灵计数）。"""
+        current = self._worker_task_counts.get(wid, 0) - 1
+        if current <= 0:
+            self._worker_task_counts.pop(wid, None)
+        else:
+            self._worker_task_counts[wid] = current
+
     async def submit(self, method: str, *args, _timeout: int = 30, _internal: bool = False, **kwargs) -> dict:
         deadline = time.monotonic() + _timeout
         # 首次建池未完成时，外部请求一律等待：半成品池（进程活着但 TQ 没连上）
@@ -590,7 +600,12 @@ class PoolManager:
         ]
         if not candidates:
             self._next_task_id -= 1
-            return {"ErrorId": "-1", "Error": "No alive worker available"}
+            alive = sum(1 for i in self.workers.values() if i.process.is_alive())
+            return {
+                "ErrorId": "-1",
+                "Error": (f"没有就绪的 worker（存活 {alive} 个，但都没完成 TQ 初始化）"
+                          if alive else "No alive worker available"),
+            }
 
         def _load(item):
             wid, info = item
@@ -601,7 +616,7 @@ class PoolManager:
                 pass
             return self._worker_task_counts.get(wid, 0) + qsize
 
-        assigned_worker, worker_info = min(candidates, key=_load)
+        assigned_worker, _worker_info = min(candidates, key=_load)
 
         future = asyncio.Future()
         self._pending[task_id] = future
@@ -616,7 +631,50 @@ class PoolManager:
 
         task = Task(id=task_id, method=method, args=args, kwargs=kwargs)
         loop = asyncio.get_event_loop()
-        await loop.run_in_executor(None, worker_info.task_queue.put, task)
+        # 投递。worker 可能正好在这一瞬间死掉（选 worker 与投递之间虽然没有 await，
+        # 但进程随时会退出）：投给死进程 = 任务石沉大海，调用方只能干等到超时；
+        # 投递本身失败（队列已关闭）时若不清理，_pending / 任务计数会一直挂着，
+        # 让池以为还有在途任务（既不缩容也误判过载）。
+        dispatched = False
+        dispatch_err = ""
+        for _ in range(2):
+            info = self.workers.get(assigned_worker)
+            if info is None or info.task_queue is None:
+                dispatch_err = f"Worker-{assigned_worker} 已从池中移除"
+            elif not info.process.is_alive():
+                dispatch_err = f"Worker-{assigned_worker} 已退出"
+            else:
+                try:
+                    await loop.run_in_executor(None, info.task_queue.put, task)
+                    dispatched = True
+                    break
+                except Exception as exc:
+                    dispatch_err = f"投递到 Worker-{assigned_worker} 失败: {exc}"
+
+            # 换一个就绪的 worker 重投（最多一次）
+            alternatives = [
+                (wid, i) for wid, i in self.workers.items()
+                if wid != assigned_worker and i.process.is_alive()
+                and i.task_queue is not None and self._is_worker_ready(wid)
+            ]
+            if not alternatives:
+                break
+            previous = assigned_worker
+            assigned_worker, _info = min(alternatives, key=_load)
+            # 计数跟着任务一起转移
+            self._dec_worker_count(previous)
+            self._worker_task_counts[assigned_worker] = (
+                self._worker_task_counts.get(assigned_worker, 0) + 1
+            )
+            self._pending_task_workers[task_id] = assigned_worker
+
+        if not dispatched:
+            # 清理悬空状态：不能留下永远等不到的 pending 和任务计数
+            self._pending.pop(task_id, None)
+            self._pending_task_workers.pop(task_id, None)
+            self._dec_worker_count(assigned_worker)
+            self.logger.warning("任务投递失败（%s）：%s", method, dispatch_err)
+            return {"ErrorId": "-1", "Error": f"任务投递失败：{dispatch_err}"}
 
         try:
             # 等待池就绪已经花掉了一部分超时预算，任务本身只能用剩下的时间
@@ -654,8 +712,8 @@ class PoolManager:
                     future.set_exception(Exception(result.error))
             # P0-1: 无论结果是否被正常处理，都需要清理 worker 任务计数
             wid = self._pending_task_workers.pop(result.id, None)
-            if wid is not None and wid >= 0 and wid in self._worker_task_counts:
-                self._worker_task_counts[wid] = max(0, self._worker_task_counts[wid] - 1)
+            if wid is not None and wid >= 0:
+                self._dec_worker_count(wid)
 
             # 清理过期的 pending
             expired = [tid for tid, f in self._pending.items() if f.done()]

@@ -110,7 +110,8 @@ async def test_no_dispatch_to_unready_worker():
     try:
         res = await pool.submit("noop", _timeout=0.3)
         assert res.get("ErrorId") == "-1", res
-        assert "No alive worker" in res.get("Error", ""), res
+        # 报错要说清原因：worker 活着但还没完成 TQ 初始化
+        assert "就绪" in res.get("Error", ""), res
 
         pool._worker_ready.add(1)          # 初始化上报到达
         res2 = await pool.submit("noop", _timeout=0.3)
