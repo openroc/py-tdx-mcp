@@ -364,6 +364,7 @@ HTTP POST /mcp
 | 扩容 | 只看**持续积压**（连续 2 次满负荷 10s），积压达 worker 数 2 倍立即扩容；初始化失败后 60s 内不扩容 |
 | 缩容 | 空闲 30s 自动缩回最小 worker 数 |
 | `refresh_cache` 弄崩 DLL | 隔离到一次性子进程执行：DLL 崩了只崩子进程，worker 存活 |
+| 结果/日志/初始化上报的收取 | **常驻读线程**（专用线程阻塞在 `mp.Queue.get`）+ `asyncio.Queue` 桥接：不再用 `run_in_executor` 做阻塞 get，不会占住默认线程池的线程（`process.join()`、PowerShell 调用不再排在读调用后面） |
 | Windows 证书库损坏 | 包内 `py_tdx_mcp/__init__.py` 打补丁，避免 `import aiohttp` 直接失败 |
 
 **压测实测**（2026-12-06，阶梯并发 1/4/8/16/32/64 每级 200 请求 + 32 并发持续 90s）：
@@ -376,7 +377,7 @@ HTTP POST /mcp
 ```bash
 # 全量单元 + 一致性用例
 python -m pytest tests -q
-# 191 passed, 11 skipped
+# 255 passed, 11 skipped
 
 # 只看逐接口一致性汇总表（需要服务在 3100 端口可用）
 python -m pytest tests/test_mcp_api_docs.py -q -s

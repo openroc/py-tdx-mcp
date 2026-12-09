@@ -5,6 +5,7 @@ import logging
 import multiprocessing as mp
 import os
 import queue
+import threading
 import time
 from dataclasses import dataclass
 from enum import Enum
@@ -18,6 +19,82 @@ WATCHDOG_INTERVAL = 5          # 存活巡检间隔（秒）
 SPAWN_GRACE = 30               # 新建 worker 的宽限期（秒），期内退出视为初始化失败
 MAX_CONSECUTIVE_INIT_FAILURES = 3   # 连续初始化失败达到该次数后停止自动补充
 SCALE_UP_BACKOFF = 60.0             # 初始化失败后多久不再扩容（客户端可能已拒绝新连接）
+
+#: 常驻读线程的轮询间隔（秒）。读线程阻塞在 mp.Queue.get(timeout=…) 上，
+#: 用它来感知"该退出了"，避免往共享队列里塞哨兵（会被 _drain_queue 抢先消费）。
+READER_POLL_INTERVAL = 0.2
+
+
+class QueueBridge:
+    """常驻读线程：把 ``mp.Queue`` 的阻塞 get 搬到专用线程，再桥接进事件循环。
+
+    原来是在事件循环里 ``run_in_executor(result_queue.get)``，有两个问题：
+
+    1. 阻塞的 get **占住线程池的线程**直到超时（原先每 0.5s 换一次），
+       池的 ``process.join()``、监控的 PowerShell 调用都得排在这些读调用后面；
+       核数少的机器上线程池很容易被"永远占着"的读调用占满，
+       真正的阻塞活（join 等）只能干等。
+    2. 每个结果都要多一次"executor → 事件循环"的往返，徒增延迟。
+
+    改法：一个专用（守护）线程阻塞在 ``mp.Queue.get()`` 上，取到数据后用
+    ``loop.call_soon_threadsafe`` 塞进 ``asyncio.Queue``，事件循环侧直接 await。
+    线程不来自默认线程池，也不会占用它。
+    """
+
+    def __init__(self, mp_queue, name: str):
+        self._mp_queue = mp_queue
+        self._name = name
+        self._loop: asyncio.AbstractEventLoop | None = None
+        self._bridge: asyncio.Queue | None = None
+        self._thread: threading.Thread | None = None
+        self._stop = threading.Event()
+
+    def start(self, loop: asyncio.AbstractEventLoop | None = None) -> None:
+        """启动读线程（必须在事件循环线程里调用）。"""
+        if self._thread is not None and self._thread.is_alive():
+            return
+        self._loop = loop or asyncio.get_event_loop()
+        self._bridge = asyncio.Queue()
+        self._stop.clear()
+        self._thread = threading.Thread(
+            target=self._run, name=f"tdx-{self._name}-reader", daemon=True
+        )
+        self._thread.start()
+
+    def _run(self) -> None:
+        while not self._stop.is_set():
+            try:
+                item = self._mp_queue.get(timeout=READER_POLL_INTERVAL)
+            except queue.Empty:
+                continue
+            except Exception:
+                continue
+            loop = self._loop
+            bridge = self._bridge
+            if loop is None or bridge is None:
+                break
+            try:
+                loop.call_soon_threadsafe(bridge.put_nowait, item)
+            except RuntimeError:
+                # 事件循环已关闭 → 没有接收方了，退出读线程
+                break
+
+    def stop(self, timeout: float = 2.0) -> None:
+        """停止读线程（等待它从阻塞的 get 里醒来）。"""
+        self._stop.set()
+        thread = self._thread
+        self._thread = None
+        if thread is not None and thread.is_alive():
+            thread.join(timeout=timeout)
+        self._bridge = None
+        self._loop = None
+
+    async def get(self):
+        """取一条数据；读线程已停止时返回 ``None``。"""
+        bridge = self._bridge
+        if bridge is None:
+            return None
+        return await bridge.get()
 
 
 def _parse_conn_file_pid(filename: str) -> int | None:
@@ -84,6 +161,10 @@ class PoolManager:
         self.result_queue: mp.Queue = mp.Queue()
         self.init_queue: mp.Queue = mp.Queue()   # worker 初始化状态上报通道
         self.log_queue: mp.Queue = mp.Queue()     # worker 日志上报通道（父进程统一写日志文件）
+        # 三条队列各配一个常驻读线程（阻塞的 get 不再占用默认线程池）
+        self._result_reader = QueueBridge(self.result_queue, "result")
+        self._init_reader = QueueBridge(self.init_queue, "init")
+        self._log_reader = QueueBridge(self.log_queue, "log")
         self.next_worker_id = 0
         self._next_task_id = 0
         self._pending: dict[int, asyncio.Future] = {}
@@ -115,6 +196,10 @@ class PoolManager:
         if self._running:
             return
         self._running = True
+        # 先起读线程，再起消费者任务：否则消费者会先 await 一个空桥接队列
+        self._result_reader.start()
+        self._init_reader.start()
+        self._log_reader.start()
         if self._result_loop_task is None or self._result_loop_task.done():
             self._result_loop_task = asyncio.create_task(self._result_loop())
         if self._scaling_task is None or self._scaling_task.done():
@@ -140,6 +225,9 @@ class PoolManager:
                 except (asyncio.CancelledError, asyncio.TimeoutError):
                     pass
                 setattr(self, task_name, None)
+        # 消费者任务停了 → 读线程也停（否则它们会一直阻塞在 mp.Queue.get 上）
+        self._result_reader.stop()
+        self._init_reader.stop()
         workers = list(self.workers.values())
         # 每个 worker 只在自己的队列里收到停止哨兵 → 退出的一定是它自己
         for info in workers:
@@ -184,6 +272,8 @@ class PoolManager:
             except (asyncio.CancelledError, asyncio.TimeoutError):
                 pass
         self._log_loop_task = None
+        # 日志读线程先停，再把队列里剩下的日志读完（否则两个消费者会互相抢）
+        self._log_reader.stop()
         self._drain_log_queue()
         for tid, f in list(self._pending.items()):
             if not f.done():
@@ -278,18 +368,11 @@ class PoolManager:
         的 InitConnect 被客户端拒绝（"返回ID小于0"），该 worker 随即退出，
         它的 4 个在途请求被中断，客户端拿到错误。
         """
-        loop = asyncio.get_event_loop()
+        self._init_reader.start()   # 幂等
         while self._running:
-            try:
-                item = await loop.run_in_executor(
-                    None, lambda: self.init_queue.get(timeout=0.5)
-                )
-            except queue.Empty:
-                continue
-            except asyncio.CancelledError:
-                return
-            except Exception:
-                continue
+            item = await self._init_reader.get()
+            if item is None:
+                break
             try:
                 wid, ok, msg = item
                 wid = int(wid)
@@ -689,17 +772,16 @@ class PoolManager:
             # worker 死亡时的 _fail_tasks_of_worker）收尾。
 
     async def _result_loop(self):
-        """在 asyncio 事件循环中处理 result_queue"""
-        loop = asyncio.get_event_loop()
+        """在 asyncio 事件循环中处理 result_queue
+
+        数据由常驻读线程（QueueBridge）送进 asyncio.Queue，这里直接 await，
+        不再在事件循环里做阻塞的 get（那会占用默认线程池的线程）。
+        """
+        self._result_reader.start()   # 幂等：已在跑就直接返回
         while self._running:
-            try:
-                result = await loop.run_in_executor(
-                    None, lambda: self.result_queue.get(timeout=0.5)
-                )
-            except queue.Empty:
-                continue
-            except Exception:
-                continue
+            result = await self._result_reader.get()
+            if result is None:
+                break
 
             future = self._pending.get(result.id)
             # P0-1: 检查 future 是否仍存在且未完成（超时则已被 finally 块移除）
@@ -720,16 +802,11 @@ class PoolManager:
 
     async def _log_loop(self):
         """F: 接收 worker 上报的日志，由主进程写入主日志文件"""
-        loop = asyncio.get_event_loop()
+        self._log_reader.start()   # 幂等
         while self._log_running:
-            try:
-                item = await loop.run_in_executor(
-                    None, lambda: self.log_queue.get(timeout=0.5)
-                )
-            except queue.Empty:
-                continue
-            except Exception:
-                continue
+            item = await self._log_reader.get()
+            if item is None:
+                break
             self._write_worker_log(item)
 
     def _write_worker_log(self, item):
