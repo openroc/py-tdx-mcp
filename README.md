@@ -315,7 +315,7 @@ HTTP POST /mcp
 ```bash
 # 全量单元 + 一致性用例
 python -m pytest tests -q
-# 128 passed, 6 skipped
+# 132 passed, 6 skipped
 
 # 只看逐接口一致性汇总表（需要服务在 3100 端口可用）
 python -m pytest tests/test_mcp_api_docs.py -q -s
@@ -389,17 +389,24 @@ dist\tdx-mcp.exe --port 3100
 - **上游 18 个交易/委托类接口未实现**（`order_stock`、`query_stock_positions`、
   `stock_account`、`subscribe_hq` 等）——本项目定位为只读行情服务，且**刻意不暴露**
   这些工具（有用例断言它们不出现在 `tools/list` 里）。
-- **`refresh_cache` 的刷新动作无法成功**：当前 TQ DLL 的 `ReFreshCacheAll` 会让调用进程
-  访问违例退出（`exitcode=3221225477`，Node 版同样如此）。已隔离到一次性子进程，
-  worker 不再被打死，调用方拿到文档形状的 `{ErrorId, Error, run_id}`，但刷新本身仍失败。
-- **`get_gpjy_value_by_date` / `get_bkjy_value_by_date` 的按期筛选在底层无效**：
-  实测该 DLL 的 prodata `type=3/5` 忽略 `year`/`mmdd`，恒返回全量历史。
+- **`refresh_cache` 已在子进程里隔离**：刷新动作在新版 DLL 下可以成功（返回
+  `Refresh Cache Success.`）；仍放在一次性子进程里执行，客户端异常也不会打伤 worker。
+- **分钟线（`1m`/`5m`/`15m`/`30m`/`1h`）取不到数据**：客户端**没有 L2 权限**时，
+  新版 TQ DLL 明确返回 `ErrorId=5`「客户端没有L2权限，无法获取小于日线的数据，
+  请获取L2权限后重启客户端再尝试」。日线及以上周期正常。旧版 DLL 在这种情况下
+  会直接让 worker 进程崩溃（0xC0000005），新版改为明确报错。
+- **`get_gpjy_value_by_date` / `get_bkjy_value_by_date` 的按期筛选已按官方 type 修正**
+  （改用 type 4/6，不再复用 3/5），实测能返回指定报告期的数据。
 - **与上游文档的少量结构差异**：`get_market_data` 的字段方向相反；
   `get_more_info` / `get_relation` / `get_scjy_value(_by_date)` 比文档多一层 `Value`。
   详见 [COMPARISON.md](docs/mcp-api/COMPARISON.md) §3.5 / §3.6 / §4.1。
 - **与 Node 版（node-tdx-mcp）的返回形状分歧**：本项目以 `docs/mcp-api/` 文档为基准，
   Node 版以实现为基准（`Msg` vs `Error`、`Code` vs `code` 等），差异见
   [COMPARISON.md](docs/mcp-api/COMPARISON.md) §7。
+- **依赖新版 TPythClient.dll 的 JSON RPC 协议**：2026/12/9 起通达信新客户端把
+  连接/数据接口改成了 JSON RPC，旧的按位置传参导出（`GetHISDATsInStr` 等）全部失效，
+  本项目已全量迁移；协议对照与 type 映射见
+  [COMPARISON.md](docs/mcp-api/COMPARISON.md) §8。
 
 ---
 
@@ -412,6 +419,7 @@ dist\tdx-mcp.exe --port 3100
 | 工具调用全部超时 | worker 初始化失败；看 `logs/tdx-<date>.log` 里 `[W-<pid>]` 的记录 |
 | `import aiohttp` 报 `[ASN1: NOT_ENOUGH_DATA]` | 系统证书库损坏；服务端已由 `py_tdx_mcp/__init__.py` 兜底，**测试脚本请改用 httpx** |
 | `get_market_updown_count` 全是 0 | TQ 的 `GetREPORTInStr` 直接返回快照 dict，不要从 `Value`/`Data` 里取 |
+| 分钟线（`1m`/`5m`…）返回 `ErrorId=5` | **客户端没有 L2 权限**，无法获取小于日线的数据；给客户端开 L2 权限并重启客户端 |
 | TdxW 目录堆积 `tms_remote_*.py` | 连接文件；worker 正常退出会清理，崩溃残留由池/刷新隔离逻辑兜底 |
 | 客户端重启太频繁 | 客户端登录失败或 DLL 不兼容；看日志里的 `重启 TdxW.exe 客户端` 与节流提示 |
 

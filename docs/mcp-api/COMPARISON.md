@@ -334,3 +334,67 @@ C 的 `main.py` 里只有 4 个工具走了 `_normalize_response`（`get_stock_l
 B 的验收套件（`src/bin/mcp-test-all.py`）在本轮改动后仍 **32/32 PASS**（断言较宽松，
 只检查关键字段存在），因此两边的行为差异不会破坏既有调用方。
 
+## 8. 新版 TPythClient.dll 协议迁移（2026-12-09）
+
+### 8.1 背景
+
+mock 客户端于 2026/12/9 09:20 升级了 `PYPlugins\TPythClient.dll`（同刻
+`PYPlugins\user\tqcenter.py`、`tqserver.py` 也更新，`user/` 与 `sys/` 内容哈希相同）。
+新版 DLL 把连接与数据接口全部改成 **JSON RPC**，旧版按位置传参的导出在新版下统一返回
+`{"ErrorId":"7","Error":"server return none"}`。
+
+旧版 5 参 `InitConnect` 会被新版 DLL 判为 `ErrorId=10 初始化连接 JSON 入参错误` ——
+这正是生产实例（3100/3101/3102）与 rust 版实例全面不可用的直接原因，与分钟线数据本身无关。
+
+### 8.2 导出对照
+
+| 导出 | 旧版签名 | 新版签名 | 本项目处理 |
+|------|----------|----------|-----------|
+| `InitConnect` | `(run_id, dll_path, conn_path, run_mode, py_version)` | `(json)` 单参 JSON | 改为 JSON：`path`/`dll_path`/`run_mode`/`py_version`/`isReInit` |
+| `GetTdxDataStr` | — | `(run_id, json, timeout)` | 通用查询入口 |
+| `SetMsgToMain` | — | `(run_id, json, timeout)` | 消息 / 自选股 / 自定义板块 |
+| `GetProDataInStr` | `(run_id, json, timeout)` | 同左 | 保持不变，但 `type` 必须传**整数**（传字符串会报 `json has no id`） |
+| `CloseConnect` | `(run_id, run_mode)` | 外部进程调用必定 0xC0000005 | **不再调用**，只清理连接文件 |
+| `GetHISDATsInStr` / `GetREPORTInStr` / `GetStockListInStr` / `GetTradeCalendarInStr` … | 位置参数 | 全部失效 | 改走 `GetTdxDataStr` |
+
+`py_version` 按官方 `tqcenter.py` 的做法由 `sys.version_info` 动态生成（主次版本拼接，如 311）。
+
+### 8.3 `GetTdxDataStr` 的 type 映射
+
+| type | 用途 | type | 用途 |
+|------|------|------|------|
+| 0 | 股票列表 | 12 | 交易日历 |
+| 1 | K 线 | 16 | `refresh_cache` |
+| 2 | 股票信息 | 17 | `refresh_kline` |
+| 3 | 快照 | 19 | 用户自选股板块 |
+| 4 | 除权除息 | 20 | `more_info` |
+| 5 | 板块列表 | 21 | 股本信息（`gb_info`，需带 `gb_type`） |
+| 6 | 板块成分股 | 23 | 所属板块 |
+| 8 | 可转债基础信息 | 9 | 新股/新债申购 |
+
+`SetMsgToMain` 的 type：`1` 自选股增删（`modify_type` 0=加 1=删）、`2` 发消息、
+`11/12/13/14` 建/删/改名/清空自定义板块。
+
+专业数据族（财务/经营/成交）仍走 `GetProDataInStr`，type 为 1..9：
+1=财务、2=按期财务、3=经营业绩、4=按期经营、5=板块经营、6=按期板块、7=市场成交、8=按期成交、9=个股单期。
+
+### 8.4 新版协议带来的行为差异（已在 MCP 层抹平）
+
+| 差异 | 新版 DLL 行为 | 本项目处理 |
+|------|---------------|-----------|
+| 复权类型 | 按**字符串**解析（`none`/`front`/`back`） | 路由层直接透传字符串（封装层兼容旧的整数写法） |
+| `count>0` | 忽略 `start_time`，只给 `end_time` | 封装层与官方一致 |
+| K 线返回 | `Value` 变成**按股票代码索引的字典** | 封装层取出本次请求那只股票的字段表，MCP 层形状不变 |
+| 交易日历 | 成功应答**不带 `ErrorId`** | 封装层补 `"ErrorId":"0"`（否则健康检查探针会误判失败并反复重建池） |
+| `get_ipo_info` | `code` 带市场后缀、无 `setcode` | MCP 层还原为裸代码 + `setcode`（市场码 0=深 1=沪 2=京） |
+| 分钟线（1m/5m/…） | 客户端**无 L2 权限**时返回 `ErrorId=5`「客户端没有L2权限，无法获取小于日线的数据」 | 原样透传（不再崩溃）；**分钟线无数据的根因即客户端缺 L2 权限** |
+
+> 旧版 DLL 在取小于日线的数据且 `count>0` 时会直接 0xC0000005 崩溃（worker 被打死）。
+> 新版改为返回明确的 L2 权限错误，这也是本次崩溃消失的直接原因。
+
+### 8.5 参考实现
+
+官方新版参考代码位于 `S:\win-apps\new_tdx_mock\PYPlugins\user\tqcenter.py`（与 `sys/` 内容相同），
+是本次协议与载荷的唯一权威来源。
+
+

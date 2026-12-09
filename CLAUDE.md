@@ -88,9 +88,18 @@ HTTP POST /mcp → handle_mcp() → route_tool_call()
 - **Errors are never masked**: `main._normalize_response()` keeps a non-"0" `ErrorId` as-is (like Node's
   `toUnified`), so "DLL 未连接" surfaces as an error instead of "success with empty data".
 - Connection file: each worker creates a unique `tms_remote_<timestamp>_<pid>_<random>.py` file in the TdxW directory for IPC
+- **新版 TPythClient.dll 走 JSON RPC**（2026-12-09 起）：`InitConnect(json)` 单参、
+  `GetTdxDataStr(run_id, json, timeout)`、`SetMsgToMain(run_id, json, timeout)`、
+  `GetProDataInStr(run_id, json, timeout)`。旧的按位置传参导出（`GetHISDATsInStr` 等）一律返回
+  `ErrorId=7 server return none`，已全量迁移；**`GetProDataInStr` 的 `type` 必须传整数**（传字符串报 `json has no id`）；
+  **`CloseConnect` 在外部进程调用必定 0xC0000005**，故不调用、只清理连接文件。
+  官方参考实现：`S:\win-apps\new_tdx_mock\PYPlugins\user\tqcenter.py`（type 映射见 `docs/mcp-api/COMPARISON.md` §8）。
+- **分钟线取不到数据 = 客户端没有 L2 权限**：新版 DLL 对小于日线的周期返回
+  `ErrorId=5 客户端没有L2权限…`（旧版 DLL 直接让 worker 0xC0000005 崩溃）。日线及以上正常。
 - **入参按上游文档校验**（`main.py`，统一 `ErrorId:"-5"`）：`get_stock_list.market` 必须是数字市场代码
   （非数字时 DLL 不报错，只会静默返回固定 9 条列表）；`get_market_data.dividendType` 只允许
-  `none/front/back`（非法值不再静默回落成 `0`）；`get_market_data` 的股票代码本地校验
+  `none/front/back`（非法值不再静默回落成 `0`；**新版 DLL 按字符串解析复权类型**，路由层直接透传字符串）；
+  `get_market_data` 的股票代码本地校验
   `^\d{6}\.(SH|SZ|BJ)$`，非法代码不进 DLL、错误写进 `Errors`（部分合法仍返回合法那部分）；
   `get_gb_info` 校验 `count>=1`、`dateList` 非空且 `len(dateList)>=count`（不校验时 DLL 会自行补数据）。
 - **`list_type` / `listType` 双写法兼容**：文档用蛇形、本地 schema 用驼峰，路由两种都读
