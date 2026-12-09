@@ -386,6 +386,32 @@ def _filter_value_fields(raw: dict, field_list: list) -> dict:
     return out
 
 
+def _shape_cb_info(result: dict, field_list: list) -> dict:
+    """可转债信息：官方返回一条扁平记录（docs/mcp-api/get_kzz_info.md）。
+
+    DLL 返回 ``{"ErrorId": "0", "Value": [{...}]}``，这里取第一条摊平成
+    顶层字段，并支持 field_list 字段筛选。
+    """
+    if not isinstance(result, dict):
+        return {"ErrorId": "-1", "Error": "无效响应"}
+    if str(result.get("ErrorId", "0")) != "0":
+        return result
+    value = result.get("Value")
+    record: dict = {}
+    if isinstance(value, list) and value and isinstance(value[0], dict):
+        record = dict(value[0])
+    elif isinstance(value, dict):
+        record = dict(value)
+    if field_list:
+        wanted = {str(f).lower() for f in field_list}
+        matched = {k: v for k, v in record.items() if k.lower() in wanted}
+        if matched:
+            record = matched
+    out = {"ErrorId": str(result.get("ErrorId", "0"))}
+    out.update(record)
+    return out
+
+
 def _pick_list_type(args: dict, canonical: str, default: int = 0) -> int:
     """读取 list_type / listType（两种写法都接受，canonical 优先）。
 
@@ -525,7 +551,8 @@ async def route_tool_call(pool: PoolManager, name: str, args: dict) -> dict:
         count = args.get("count", -1)
         dividend_type = args.get("dividendType", "none")
         field_list = args.get("fieldList", [])
-        # fillData: TQ DLL 的 K 线接口没有向后填充能力，该参数仅保留兼容
+        # fill_data: 多只股票一起取K线时是否向后填充空缺（DLL 接受该键）
+        fill_data = args.get("fillData")
 
         if not stock_list:
             return {"ErrorId": "-1", "Error": "stockList 不能为空"}
@@ -553,7 +580,7 @@ async def route_tool_call(pool: PoolManager, name: str, args: dict) -> dict:
             if not STOCK_CODE_RE.match(str(code)):
                 errors[code] = "股票代码格式错误：应为 6 位数字 + .SH/.SZ/.BJ（如 688318.SH）"
                 continue
-            r = await pool.submit("get_market_data", code, start_time, end_time, period, dt, count)
+            r = await pool.submit("get_market_data", code, start_time, end_time, period, dt, count, fill_data)
             if isinstance(r, dict) and r.get("ErrorId") == "0":
                 results[code] = _filter_fields(r, field_list)
             else:
@@ -742,9 +769,10 @@ async def route_tool_call(pool: PoolManager, name: str, args: dict) -> dict:
                                 args.get("stockList", []),
                                 args.get("fieldList", []))
 
-    # get_cb_info
+    # get_cb_info（官方对应 get_kzz_info：返回一条扁平记录）
     if name == "get_cb_info":
-        return await pool.submit("get_cb_info", args.get("stockCode", ""))
+        return _shape_cb_info(await pool.submit("get_cb_info", args.get("stockCode", "")),
+                              args.get("fieldList", []))
 
     # get_ipo_info
     if name == "get_ipo_info":
@@ -823,10 +851,13 @@ async def route_tool_call(pool: PoolManager, name: str, args: dict) -> dict:
                                   count)
 
     # refresh_cache
-    # TQ DLL 只提供 ReFreshCacheAll（全量刷新），market / force 无对应底层能力，接收但忽略；
+    # 官方签名 refresh_cache(market='AG', force=False)：market 指定刷新的市场，
+    # force=True 时无视 10 分钟冷却期强制刷新。
     # 该 DLL 调用会弄崩进程，已隔离到一次性子进程里执行（见 refresh.py）
     if name == "refresh_cache":
-        return _msg_to_error(await pool.submit("refresh_cache"))
+        market = str(args.get("market", "AG") or "AG")
+        force = bool(args.get("force", False))
+        return _msg_to_error(await pool.submit("refresh_cache", market, force))
 
     # refresh_kline
     if name == "refresh_kline":

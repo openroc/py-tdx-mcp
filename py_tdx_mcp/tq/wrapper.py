@@ -10,6 +10,7 @@ InitConnect           ``(json)`` —— 单参 JSON，含 path/dll_path/run_mode
 GetTdxDataStr         ``(run_id, json, timeout)`` —— 通用查询
 SetMsgToMain          ``(run_id, json, timeout)`` —— 客户端交互（消息/自选股/板块）
 GetProDataInStr       ``(run_id, json, timeout)`` —— 专业数据（财务/经营/成交）
+TdxFuncMain           ``(run_id, json, timeout)`` —— 通达信公式（公式列表/计算）
 ====================  ==========================================================
 
 旧版按位置传参的导出（``GetHISDATsInStr`` / ``GetREPORTInStr`` /
@@ -55,6 +56,7 @@ _ffi.cdef("""
     const char* GetTdxDataStr(int runId, const char* jsonStr, int timeout);
     const char* SetMsgToMain(int runId, const char* jsonStr, int timeout);
     const char* GetProDataInStr(int runId, const char* jsonStr, int timeout);
+    const char* TdxFuncMain(int runId, const char* jsonStr, int timeout);
 """)
 
 
@@ -176,39 +178,80 @@ class TqWrapper:
 
     # ======== JSON RPC ========
 
-    def _rpc(self, payload: dict, timeout: int) -> dict:
-        """通用查询（GetTdxDataStr）"""
+    def _call(self, func, payload: dict, timeout: int) -> dict:
+        """调用 DLL 导出函数，并按游标拼接传输分页（TPythPaged）。
+
+        新版 DLL 在应答过大时会返回传输分页信封
+        ``{"TPythPaged": true, "page_token": ..., "page_data": "<json 片段>", ...}``，
+        需要用 ``_tpyth_page_token`` / ``_tpyth_page_offset`` 继续取下一段，
+        再把各段拼起来解析（与官方 tqcenter.py 的 ``_call_rpc_json_paged`` 一致）。
+        """
         body = dict(payload)
         body["id"] = self._run_id
-        result = self._lib.GetTdxDataStr(
-            self._run_id, _b(json.dumps(body, ensure_ascii=False)), timeout)
-        return _parse(result)
+        result = func(self._run_id, _b(json.dumps(body, ensure_ascii=False)), timeout)
+        data = _parse(result)
+        if not isinstance(data, dict) or not data.get("TPythPaged"):
+            return data
+        token = data.get("page_token", "")
+        if not token:
+            return data
+        chunks = []
+        while True:
+            chunks.append(data.get("page_data", "") or "")
+            if not data.get("has_more"):
+                break
+            next_offset = data.get("next_page_offset")
+            if next_offset is None:
+                break
+            page_req = {
+                "id": self._run_id,
+                "_tpyth_page_token": token,
+                "_tpyth_page_offset": str(next_offset),
+            }
+            result = func(self._run_id, _b(json.dumps(page_req, ensure_ascii=False)), timeout)
+            data = _parse(result)
+        try:
+            merged = json.loads("".join(chunks))
+        except Exception:
+            return {"ErrorId": "-1", "Error": "分页数据拼接失败"}
+        if isinstance(merged, dict):
+            merged.setdefault("ErrorId", "0")
+        return merged
+
+    def _rpc(self, payload: dict, timeout: int) -> dict:
+        """通用查询（GetTdxDataStr）"""
+        return self._call(self._lib.GetTdxDataStr, payload, timeout)
 
     def _rpc_msg(self, payload: dict, timeout: int) -> dict:
         """客户端交互（SetMsgToMain）：消息、自选股、自定义板块"""
-        body = dict(payload)
-        body["id"] = self._run_id
-        result = self._lib.SetMsgToMain(
-            self._run_id, _b(json.dumps(body, ensure_ascii=False)), timeout)
-        return _parse(result)
+        return self._call(self._lib.SetMsgToMain, payload, timeout)
 
     def _rpc_pro(self, payload: dict, timeout: int) -> dict:
         """专业数据（GetProDataInStr）：财务/经营/成交数据"""
-        body = dict(payload)
-        body["id"] = self._run_id
-        result = self._lib.GetProDataInStr(
-            self._run_id, _b(json.dumps(body, ensure_ascii=False)), timeout)
-        return _parse(result)
+        return self._call(self._lib.GetProDataInStr, payload, timeout)
+
+    def _rpc_func(self, payload: dict, timeout: int) -> dict:
+        """通达信公式（GetTdxDataStr 之外的 TdxFuncMain 导出）"""
+        return self._call(self._lib.TdxFuncMain, payload, timeout)
 
     @staticmethod
     def _convert_time(t: str) -> str:
         if not t:
             return ''
-        if len(t) == 8:
-            return f"{t[:4]}-{t[4:6]}-{t[6:8]} 00:00:00"
-        if len(t) >= 14:
-            return f"{t[:4]}-{t[4:6]}-{t[6:8]} {t[8:10]}:{t[10:12]}:{t[12:14]}"
-        return t
+        text = str(t).strip()
+        if len(text) == 8 and text.isdigit():
+            return f"{text[:4]}-{text[4:6]}-{text[6:8]} 00:00:00"
+        if len(text) >= 14 and text.isdigit():
+            text = text[:14]
+            return f"{text[:4]}-{text[4:6]}-{text[6:8]} {text[8:10]}:{text[10:12]}:{text[12:14]}"
+        # 已经带分隔符的格式：补足到 YYYY-MM-DD HH:MM:SS
+        if len(text) == 10:
+            return f"{text} 00:00:00"
+        if len(text) == 16:
+            return f"{text}:00"
+        if len(text) == 19:
+            return text
+        return text
 
     @staticmethod
     def _convert_suffix(code: str) -> str:
@@ -241,7 +284,8 @@ class TqWrapper:
         return self._rpc({"type": 0, "market": market, "list_type": list_type}, timeout)
 
     def get_market_data(self, code: str, start_time: str, end_time: str, period: str,
-                        dividend_type: Any = "none", count: int = -1, timeout: int = 60000) -> dict:
+                        dividend_type: Any = "none", count: int = -1, fill_data: Any = None,
+                        timeout: int = 60000) -> dict:
         if not end_time:
             from datetime import datetime
             end_time = datetime.now().strftime("%Y%m%d%H%M%S")
@@ -263,6 +307,9 @@ class TqWrapper:
             "stock_page_index": 0,
             "stock_page_size": 100,
         }
+        # fill_data：多只股票一起取K线时是否向后填充空缺（DLL 接受该键）
+        if fill_data is not None:
+            payload["fill_data"] = bool(fill_data)
         data = self._rpc(payload, timeout)
         if data.get("ErrorId") != "0":
             return data
@@ -454,8 +501,13 @@ class TqWrapper:
 
     # ======== 客户端交互 ========
 
-    def refresh_cache(self, timeout: int = 60000) -> dict:
-        return self._rpc({"type": 16, "market": "AG", "force": False}, timeout)
+    def refresh_cache(self, market: str = "AG", force: bool = False, timeout: int = 60000) -> dict:
+        """刷新行情缓存。
+
+        官方签名 ``refresh_cache(market='AG', force=False)``；客户端按 market
+        区分市场（'AG'=A股、'HK'=港股……），force=True 时无视 10 分钟冷却期。
+        """
+        return self._rpc({"type": 16, "market": market, "force": bool(force)}, timeout)
 
     def refresh_kline(self, codes: list[str], period: str, timeout: int = 60000) -> dict:
         return self._rpc({"type": 17, "stock_list": codes, "period": period}, timeout)

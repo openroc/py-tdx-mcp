@@ -25,7 +25,8 @@ READY_WAIT = 8
 JOIN_TIMEOUT = 18
 
 
-def _refresh_child(dll_path: str, conn_dir: str, conn_file: str, timeout: int, q) -> None:
+def _refresh_child(dll_path: str, conn_dir: str, conn_file: str, timeout: int, q,
+                   market: str = "AG", force: bool = False) -> None:
     """子进程：自己连一次客户端，然后调 ReFreshCacheAll。"""
     w = None
     try:
@@ -44,7 +45,7 @@ def _refresh_child(dll_path: str, conn_dir: str, conn_file: str, timeout: int, q
             if probe.get("ErrorId") == "0":
                 break
             time.sleep(1)
-        q.put(w.refresh_cache(timeout=timeout))
+        q.put(w.refresh_cache(market=market, force=force, timeout=timeout))
     except Exception as e:
         q.put({"ErrorId": "-1", "Error": f"刷新缓存失败：{e}"})
     finally:
@@ -55,13 +56,14 @@ def _refresh_child(dll_path: str, conn_dir: str, conn_file: str, timeout: int, q
                 pass
 
 
-def refresh_cache_isolated(dll_path: str, conn_dir: str, timeout: int = REFRESH_TIMEOUT) -> dict:
+def refresh_cache_isolated(dll_path: str, conn_dir: str, timeout: int = REFRESH_TIMEOUT,
+                           market: str = "AG", force: bool = False) -> dict:
     """在一次性子进程里执行刷新缓存，返回 DLL 的原始响应或错误信封。"""
     ctx = mp.get_context("spawn")
     q = ctx.Queue()
     conn_file = f"tms_remote_refresh_{os.getpid()}_{int(time.time() * 1000)}.py"
     p = ctx.Process(target=_refresh_child,
-                    args=(dll_path, conn_dir, conn_file, timeout, q),
+                    args=(dll_path, conn_dir, conn_file, timeout, q, market, force),
                     daemon=True)
     p.start()
     try:

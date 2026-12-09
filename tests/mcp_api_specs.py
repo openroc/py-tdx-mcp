@@ -33,7 +33,6 @@ LOCAL_ONLY_TOOLS = {
     "get_market_updown_count": {"fields_at": "data_code", "fields": ["upHome", "downHome"]},
     "price_df": {"fields_at": "price_df", "fields": ["Date", "Open", "High", "Low", "Close"]},
     "get_trading_calendar": {"fields_at": "data_item_str", "fields": []},
-    "get_cb_info": {"fields_at": "envelope", "fields": []},
 }
 
 
@@ -316,6 +315,21 @@ SPECS: dict[str, Spec] = {
         "get_gb_info", "get_gb_info",
         {"stockCode": "688318.SH", "dateList": ["20250102"], "count": 1}, "value_item",
         ["Date", "Zgb", "Ltgb"],
+    ),
+    # ---------------- 可转债（官方 get_kzz_info，MCP 工具名沿用 Node 的 get_cb_info） ----------------
+    "get_kzz_info": _s(
+        "get_kzz_info", "get_cb_info", {"stockCode": "123039.SZ"}, "top",
+        ["SetCode", "KZZCode", "HSCode", "ZGPrice", "CurRate", "RestScope", "PutBack",
+         "ForceRedeem", "ZGDate", "EndPrice", "EndDate", "ZGRate", "RealValue", "ExpireYield",
+         "KZZScore", "HSScore", "RedeemDate", "RedeemPrice", "PutDate", "PutPrice", "ZGCode",
+         "AGPrice", "KZZPrice", "KZZYj", "ZGValue"],
+        known_missing=["SetCode", "KZZCode", "HSCode", "ZGPrice", "CurRate", "RestScope",
+                       "PutBack", "ForceRedeem", "ZGDate", "EndPrice", "EndDate", "ZGRate",
+                       "RealValue", "ExpireYield", "KZZScore", "HSScore", "RedeemDate",
+                       "RedeemPrice", "PutDate", "PutPrice", "ZGCode", "AGPrice", "KZZPrice",
+                       "KZZYj", "ZGValue"],
+        note="MCP 工具名沿用 Node 的 get_cb_info；返回一条扁平记录（官方 tqcenter 同形状）；"
+             "当前 mock 客户端没有可转债数据，返回空记录",
     ),
     # ---------------- 板块 / 客户端交互 ----------------
     # 这几个有副作用（改客户端的自建板块），由 test_sector_lifecycle 统一覆盖

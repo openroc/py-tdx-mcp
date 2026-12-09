@@ -174,6 +174,9 @@ class TqWorker(mp.Process):
             # ReFreshCacheAll 会让调用进程访问违例退出，放到一次性子进程里跑，
             # 崩了只崩子进程，worker 不会被打死（见 refresh.py）
             from .refresh import refresh_cache_isolated
-            return refresh_cache_isolated(self.dll_path, self.tq.connection_dir)
+            market = str(args[0]) if args else "AG"
+            force = bool(args[1]) if len(args) > 1 else False
+            return refresh_cache_isolated(self.dll_path, self.tq.connection_dir,
+                                          market=market, force=force)
         func = getattr(self.tq, method)
         return func(*args, **kwargs)

@@ -338,7 +338,6 @@ def test_local_only_tools(tool, client, tools):
         "get_market_updown_count": {},
         "price_df": {"stockList": ["688318.SH"], "period": "1d", "count": 3},
         "get_trading_calendar": {"market": "SH", "startTime": "20251201", "endTime": "20251231"},
-        "get_cb_info": {"stockCode": "128036.SZ"},
     }[tool]
     resp = call_tool(client, tool, args)
     assert isinstance(resp, dict) and "ErrorId" in resp, f"{tool} 没有返回标准信封: {resp}"
