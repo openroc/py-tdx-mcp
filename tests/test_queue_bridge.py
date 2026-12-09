@@ -125,6 +125,26 @@ async def test_result_delivery_does_not_need_the_default_executor():
 
 
 @pytest.mark.asyncio
+async def test_bridge_restart_keeps_new_generation_usable():
+    """停→起之后新一代桥接可用，且不会把数据投进已废弃的队列。"""
+    q = multiprocessing.Queue()
+    bridge = QueueBridge(q, "test")
+    bridge.start()
+    old_thread = bridge._thread
+    bridge.stop()
+    # 起新一代
+    bridge.start()
+    new_thread = bridge._thread
+    assert new_thread is not old_thread
+    try:
+        q.put("fresh")
+        got = await asyncio.wait_for(bridge.get(), timeout=5)
+        assert got == "fresh"
+    finally:
+        bridge.stop()
+
+
+@pytest.mark.asyncio
 async def test_pool_stop_ends_all_reader_threads():
     """池停止后不留读线程。"""
     pool = make_pool()

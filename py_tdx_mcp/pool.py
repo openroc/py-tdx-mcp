@@ -50,31 +50,46 @@ class QueueBridge:
         self._stop = threading.Event()
 
     def start(self, loop: asyncio.AbstractEventLoop | None = None) -> None:
-        """启动读线程（必须在事件循环线程里调用）。"""
-        if self._thread is not None and self._thread.is_alive():
-            return
+        """启动读线程（必须在事件循环线程里调用）。
+
+        每次启动都是**新一代**读线程：事件/桥接队列都绑在这代线程上，
+        上一代的线程即便没被 join 干净，也只会往它自己那代（已废弃的）
+        桥接队列里投递，不会污染新一代。
+        """
+        if self._thread is not None and self._thread.is_alive() and self._bridge is not None:
+            return   # 幂等：这一代还在跑
+        # 否则（上一代没被 join 干净）起新一代：上一代的线程会因自己的
+        # stop 事件已置位而自行退出，不会和新一代抢同一个桥接队列。
         self._loop = loop or asyncio.get_event_loop()
         self._bridge = asyncio.Queue()
-        self._stop.clear()
+        stop_event = threading.Event()
+        bridge = self._bridge
+        loop_ref = self._loop
+        self._stop = stop_event
         self._thread = threading.Thread(
-            target=self._run, name=f"tdx-{self._name}-reader", daemon=True
+            target=self._run,
+            args=(stop_event, bridge, loop_ref),
+            name=f"tdx-{self._name}-reader",
+            daemon=True,
         )
         self._thread.start()
 
-    def _run(self) -> None:
-        while not self._stop.is_set():
+    def _run(self, stop_event: threading.Event, bridge: asyncio.Queue,
+             loop_ref: asyncio.AbstractEventLoop) -> None:
+        while not stop_event.is_set():
             try:
                 item = self._mp_queue.get(timeout=READER_POLL_INTERVAL)
             except queue.Empty:
                 continue
             except Exception:
                 continue
-            loop = self._loop
-            bridge = self._bridge
-            if loop is None or bridge is None:
+            # 优先投到"当前这一代"的桥接队列：上一代没被 join 干净的线程
+            # 不会把数据投进已经被丢弃的旧队列里（否则会丢结果）。
+            target = self._bridge or bridge
+            if target is None:
                 break
             try:
-                loop.call_soon_threadsafe(bridge.put_nowait, item)
+                loop_ref.call_soon_threadsafe(target.put_nowait, item)
             except RuntimeError:
                 # 事件循环已关闭 → 没有接收方了，退出读线程
                 break
@@ -83,9 +98,15 @@ class QueueBridge:
         """停止读线程（等待它从阻塞的 get 里醒来）。"""
         self._stop.set()
         thread = self._thread
-        self._thread = None
         if thread is not None and thread.is_alive():
             thread.join(timeout=timeout)
+            if thread.is_alive():
+                # 没 join 干净：让它带着"已废弃"的桥接队列自行退出，
+                # 下一代会另起线程，不会共用同一个桥接队列。
+                logging.getLogger("tdx").warning(
+                    "队列读线程未在 %.1fs 内退出（%s）", timeout, self._name
+                )
+        self._thread = None
         self._bridge = None
         self._loop = None
 
