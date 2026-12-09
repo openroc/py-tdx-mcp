@@ -61,15 +61,29 @@ _ffi.cdef("""
 def _b(s) -> bytes:
     return s.encode("utf-8") if isinstance(s, str) else s or b""
 
+def _decode(raw: bytes) -> str:
+    """解码 DLL 应答。
+
+    新版 DLL 的多数接口返回 UTF-8，但**专业数据**（GetProDataInStr）返回的是
+    GBK（代码页 936）。整段按 UTF-8 解会失败，必须回退到 GBK，否则专业数据
+    相关的接口全部解析失败。
+    """
+    try:
+        return raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return raw.decode("gbk", errors="replace")
+
+
 def _s(b) -> str:
     # cffi returns char* as cdata, not bytes
     if isinstance(b, bytes):
-        return b.decode("utf-8")
+        return _decode(b)
     # Handle cffi CData pointers
     try:
-        return _ffi.string(b).decode("utf-8")
+        raw = _ffi.string(b)
     except Exception:
         return str(b) if b else ""
+    return _decode(raw)
 
 def _parse(raw) -> dict:
     text = _s(raw)
