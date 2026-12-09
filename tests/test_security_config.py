@@ -14,7 +14,12 @@ from pathlib import Path
 import pytest
 
 from py_tdx_mcp.config import Config, _parse_ports, _parse_roots
-from py_tdx_mcp.main import _check_path_allowed, _is_loopback
+from py_tdx_mcp.main import (
+    _apply_cli_overrides,
+    _build_arg_parser,
+    _check_path_allowed,
+    _is_loopback,
+)
 
 
 # --------------------------------------------------------------------------- 端口解析
@@ -112,6 +117,48 @@ def test_is_loopback_true(host):
 @pytest.mark.parametrize("host", ["0.0.0.0", "192.168.1.10", "", "example.com"])
 def test_is_loopback_false(host):
     assert _is_loopback(host) is False
+
+
+def test_default_host_is_loopback(monkeypatch):
+    """默认只监听本机。
+
+    服务默认没有鉴权，绑 0.0.0.0 等于"谁能连上就能用全部工具"
+    （含 send_file 发送本机文件），所以默认值必须是 127.0.0.1。
+    """
+    monkeypatch.delenv("TDX_HOST", raising=False)
+    assert Config().host == "127.0.0.1"
+    assert Config.from_env().host == "127.0.0.1"
+
+
+def test_env_host_overrides_default(monkeypatch):
+    """环境变量仍可显式改成对外监听。"""
+    monkeypatch.setenv("TDX_HOST", "0.0.0.0")
+    assert Config.from_env().host == "0.0.0.0"
+
+
+def test_cli_host_overrides_env(monkeypatch):
+    """--host 优先于 TDX_HOST（与 --dll-path 的优先级一致）。"""
+    monkeypatch.setenv("TDX_HOST", "0.0.0.0")
+    args = _build_arg_parser().parse_args(["--host", "127.0.0.1"])
+    config = _apply_cli_overrides(Config.from_env(), args)
+    assert config.host == "127.0.0.1"
+
+
+def test_cli_host_can_open_up_external_access(monkeypatch):
+    """显式 --host 0.0.0.0 可以对外提供服务（此时启动时会打无鉴权告警）。"""
+    monkeypatch.delenv("TDX_HOST", raising=False)
+    args = _build_arg_parser().parse_args(["--host", "0.0.0.0"])
+    config = _apply_cli_overrides(Config.from_env(), args)
+    assert config.host == "0.0.0.0"
+    assert _is_loopback(config.host) is False
+
+
+def test_cli_without_host_keeps_config(monkeypatch):
+    """不给 --host 时不覆盖环境变量/默认值。"""
+    monkeypatch.setenv("TDX_HOST", "0.0.0.0")
+    args = _build_arg_parser().parse_args([])
+    config = _apply_cli_overrides(Config.from_env(), args)
+    assert config.host == "0.0.0.0"
 
 
 # --------------------------------------------------------------------------- worker 数量

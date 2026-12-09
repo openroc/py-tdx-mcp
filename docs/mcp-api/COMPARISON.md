@@ -306,6 +306,7 @@ C 的 `main.py` 里只有 4 个工具走了 `_normalize_response`（`get_stock_l
 | 35 | 结果/日志/初始化上报的收取用 `run_in_executor(mp_queue.get)`：阻塞的 get **一直占着默认线程池的线程**（每 0.5s 换一次），`process.join()`、监控的 PowerShell 调用都得排在后面；核数少时线程池容易被占满，每个结果还要多一次"executor → 事件循环"往返 | 新增 `QueueBridge`：**常驻读线程**（专用守护线程阻塞在 `mp.Queue.get`）+ `asyncio.Queue` 桥接（`call_soon_threadsafe` 投递），事件循环侧直接 await；池停止时读线程一并退出，不留悬挂线程 |
 | 36 | 批量分页没对齐官方 `ErrorId=19`（"数据过大，无法完全返回"）语义：遇 19 仍继续翻页，且最终 ErrorId 取自最后一页 → 数据被截断却被报成"成功" | `_batch` 命中 19 即停止翻页并保留 `ErrorId=19`；`_shape_batch` 对 19 仍按成功形状把已取到的部分放进 `Data`，并附"返回结果不完整"说明 |
 | 37 | 上游 `ErrorId=20`（TQ 会话失效）没有专门语义：当成普通错误应答返回，而连接其实已经死了（下一个请求必然再错），调用方也看不出是"会话失效" | 对齐官方 `tqcenter.py::_json_loads_with_errorid_guard`：`_call()` 的三处解析点（首段 / 续段 / 分页合并，官方 482/519/521）命中 `ErrorId=20` 即抛 `TqFatalError`；worker 捕获后回**保留 `ErrorId=20`** 的错误信封 → 关闭 TQ 连接 → 以退出码 `TQ_FATAL_EXIT_CODE` 退出，池补一个新 worker（新的 `run_id`）。初始化**不走**拦截器（官方 884-900 用原始 `json.loads`） |
+| 38 | 默认监听 `0.0.0.0` + 默认无鉴权 = **默认对外开放全部工具**（含 `send_file` 读本机文件），只能靠"启动时打一条警告"提醒；命令行也无法改监听地址 | 默认监听地址改为 `127.0.0.1`（`Config.host` 与 `TDX_HOST` 的默认值），对外提供服务时显式 `--host 0.0.0.0`（命令行优先于环境变量）；"无鉴权 + 非本机监听"的启动告警保留 |
 
 ### 实测验证（真实 DLL：`S:\win-apps\new_tdx_mock\PYPlugins\TPythClient.dll`）
 

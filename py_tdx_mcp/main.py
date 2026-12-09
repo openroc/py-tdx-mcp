@@ -1403,30 +1403,51 @@ async def _bootstrap_pool(pool, monitor, wait_timeout: float = 300.0):
         logger.error("建立工作池时发生异常: %s", e)
 
 
-async def main():
+def _build_arg_parser():
+    """构造命令行解析器（单独抽出来便于用例直接验证 CLI 契约）。"""
     import argparse
     parser = argparse.ArgumentParser(description="TDX MCP Server")
     parser.add_argument("--http", action="store_true", help="启用 HTTP 模式")
     parser.add_argument("--port", type=int, nargs="+", default=[3100], help="端口（可指定多个，如 3100 3101）")
     parser.add_argument("--dll-path", type=str, default="", help="TQ DLL 路径")
+    # 默认只监听本机（服务默认没有鉴权）；对外提供服务时显式指定 0.0.0.0
+    parser.add_argument("--host", type=str, default=None,
+                        help="监听地址（默认 127.0.0.1；对外提供服务用 0.0.0.0）")
     # 服务未启动时也能查版本：argparse 直接打印并退出（exit code 0），
     # 不碰 DLL / 不建池，纯本地动作。
     parser.add_argument("--version", action="version", version=f"tdx-mcp {__version__}")
     parser.add_argument("--log-level", default="INFO", choices=["DEBUG", "INFO", "WARN", "ERROR"])
-    args = parser.parse_args()
+    return parser
 
-    logger = setup_logging(args.log_level)
-    config = Config.from_env()
+
+def _apply_cli_overrides(config: Config, args) -> Config:
+    """把命令行参数覆盖到配置上（命令行 > 环境变量 > 默认值）。
+
+    单独抽出来便于用例直接验证 CLI 契约，不必真的起服务。
+    """
     config.ports = args.port
     config.log_level = args.log_level
+    if args.host:
+        # 命令行优先于环境变量（与 --dll-path 的优先级一致）
+        config.host = args.host.strip() or config.host
     if args.dll_path:
         config.dll_path = args.dll_path
         # Derive tdxw_path from dll_path (dll is in PYPlugins/, tdxw is one level up)
         config.tdxw_path = str(Path(args.dll_path).parent.parent / "TdxW.exe")
+    return config
 
-    logger.info(f"TDX MCP Server 启动 (ports={config.ports})")
 
-    # 安全提示：默认没有认证、默认监听所有网卡 —— 组合起来等于"谁能连上就能用全部工具"。
+async def main():
+    parser = _build_arg_parser()
+    args = parser.parse_args()
+
+    logger = setup_logging(args.log_level)
+    config = _apply_cli_overrides(Config.from_env(), args)
+
+    logger.info(f"TDX MCP Server 启动 (ports={config.ports}, host={config.host})")
+
+    # 安全提示：默认没有认证、默认只监听本机 —— 绑到所有网卡时等于
+    # "谁能连上就能用全部工具"，所以对外监听时必须提醒。
     if not config.auth_token and not _is_loopback(config.host):
         logger.warning(
             "安全提示：未配置 MCP_AUTH_TOKEN，且监听 %s（外部可达）；"

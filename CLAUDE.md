@@ -35,7 +35,7 @@ python -m build && twine check dist/*
 - `TDX_DLL_PATH` — path to `TdxW.exe` (also sets `tdxw_path` automatically)
 - `TDX_TDXW_PATH` — explicit path to `TdxW.exe` (overrides `TDX_DLL_PATH`)
 - `TDX_PORT` — default port(s), comma-separated (default: 3100)
-- `TDX_HOST` — bind host (default: 0.0.0.0)
+- `TDX_HOST` — bind host (default: 127.0.0.1；对外服务用 `--host 0.0.0.0` 或 `TDX_HOST=0.0.0.0`)
 - `TDX_MIN_WORKERS` / `TDX_MAX_WORKERS` — worker pool size (default: 2/4)
 - `MCP_AUTH_TOKEN` — optional Bearer token for API auth
 

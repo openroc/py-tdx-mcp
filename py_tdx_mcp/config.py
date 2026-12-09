@@ -126,7 +126,10 @@ def _parse_roots(roots_str: str) -> list[str]:
 
 @dataclass
 class Config:
-    host: str = "0.0.0.0"
+    # 默认只监听本机：服务默认没有鉴权，绑到所有网卡等于"谁能连上就能用全部工具"
+    # （含 send_file 发送本机文件）。需要对外提供服务时显式指定 0.0.0.0
+    # （命令行 --host 0.0.0.0 或环境变量 TDX_HOST=0.0.0.0）。
+    host: str = "127.0.0.1"
     ports: list[int] = field(default_factory=lambda: [3100])
     min_workers: int = 2
     # max_workers 上限 4：实测吞吐在 4 个 worker 见顶（2→51 rps，4→64 rps，
@@ -210,7 +213,7 @@ class Config:
         tdxw_login_method = os.environ.get("TDX_LOGIN_METHOD") or ini_tdx.get(_INI_KEY_TDXW_LOGIN_METHOD, "sendkeys")
 
         return cls(
-            host=os.environ.get("TDX_HOST", "0.0.0.0"),
+            host=os.environ.get("TDX_HOST", "127.0.0.1"),
             ports=ports,
             min_workers=_read_int_env("TDX_MIN_WORKERS", 2),
             max_workers=_read_int_env("TDX_MAX_WORKERS", 4),
