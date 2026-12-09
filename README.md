@@ -422,6 +422,10 @@ dist\tdx-mcp.exe --port 3100
   新版 TQ DLL 明确返回 `ErrorId=5`「客户端没有L2权限，无法获取小于日线的数据，
   请获取L2权限后重启客户端再尝试」。日线及以上周期正常。旧版 DLL 在这种情况下
   会直接让 worker 进程崩溃（0xC0000005），新版改为明确报错。
+  - **另一条路**：绕开客户端，直连 **TDX 服务器的 TCP 协议**（classic protocol）
+    同样能拿到 1/5/15/30/60 分钟线，**不受 L2 权限限制**（`easy-tdx-rust` 实测可用，
+    单次 800 根、可翻页回溯）。本项目目前只走 TQ DLL，尚未接这条 fallback，
+    详见 [COMPARISON.md](docs/mcp-api/COMPARISON.md) §9.6。
 - **`get_gpjy_value_by_date` / `get_bkjy_value_by_date` 的按期筛选已按官方 type 修正**
   （改用 type 4/6，不再复用 3/5），实测能返回指定报告期的数据。
 - **与上游文档的少量结构差异**：`get_market_data` 的字段方向相反；
