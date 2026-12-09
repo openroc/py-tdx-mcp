@@ -295,6 +295,9 @@ C 的 `main.py` 里只有 4 个工具走了 `_normalize_response`（`get_stock_l
 | 25 | 整数入参转换失败被静默改成另一个语义的值（`count="10"` → `-1` = 拉全量历史） | 统一用 `_int_arg()`：转换不了就回 `ErrorId:"-5"` |
 | 26 | 列表入参传字符串时被 `list()` 拆成字符（`stockList="600519.SH"` → 9 个"股票"） | 路由入口统一归一：字符串按单个元素处理 |
 | 27 | MCP 握手必经的 `notifications/initialized` 被回 `-32601 Method not found` | 通知类请求回 202（无响应体），见 §1.5 |
+| 28 | 默认监听 `0.0.0.0` + 无鉴权，组合起来等于"谁能连上就能用全部工具"（含 `send_file` 读取本机文件），且启动时没有任何提示 | 启动时检测"无 `MCP_AUTH_TOKEN` + 非本机监听"并打印警告；README 补安全提示 |
+| 29 | `send_file` 的 `filePath` 无任何限制 | 新增可选目录白名单 `TDX_SEND_FILE_ROOTS`（`;` 分隔）；**默认不配置 = 不限制**（保持历史行为），配置后越界（含 `..` 穿越）回 `ErrorId:"-5"` |
+| 30 | `TDX_PORT=abc` / `TDX_PORT=3100,` 直接抛裸 `ValueError` 栈崩在启动阶段；`TDX_MIN_WORKERS=abc` 同理 | 端口/worker 数量改为可读报错（`SystemExit` 带原因）或回落到默认值 |
 
 ### 实测验证（真实 DLL：`S:\win-apps\new_tdx_mock\PYPlugins\TPythClient.dll`）
 

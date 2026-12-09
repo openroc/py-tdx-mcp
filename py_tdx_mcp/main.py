@@ -513,6 +513,33 @@ def _list_arg(args: dict, field: str) -> list:
     return [value]
 
 
+def _is_loopback(host: str) -> bool:
+    """监听地址是否只对本机可见。"""
+    h = (host or "").strip().lower()
+    return h in ("127.0.0.1", "::1", "localhost") or h.startswith("127.")
+
+
+def _check_path_allowed(file_path: str, roots: list) -> str | None:
+    """检查文件路径是否落在允许的目录内。
+
+    返回 ``None`` 表示允许；否则返回给调用方的错误说明。
+    路径按绝对路径比较（``resolve`` 消掉 ``..``），避免目录穿越。
+    """
+    try:
+        resolved = Path(file_path).resolve()
+    except OSError as exc:
+        return f"filePath 无法解析：{exc}"
+    for root in roots:
+        try:
+            root_resolved = Path(root).resolve()
+        except OSError:
+            continue
+        if resolved == root_resolved or root_resolved in resolved.parents:
+            return None
+    return (f"filePath 不在允许的目录内（允许：{', '.join(roots)}）；"
+            f"如需放开请调整 TDX_SEND_FILE_ROOTS")
+
+
 def _extract_dates(results: dict) -> list:
     """从各股票的原始 K 线结果中提取日期列表。
 
@@ -1115,6 +1142,12 @@ async def route_tool_call(pool: PoolManager, name: str, args: dict) -> dict:
         file_path = args.get("filePath", "")
         if not file_path:
             return {"ErrorId": ERR_INVALID_PARAM, "Error": "filePath 不能为空"}
+        roots = getattr(pool.config, "send_file_roots", None)
+        if roots:
+            # 配置了白名单：只允许发白名单目录下的文件（默认不配置 = 不限制）
+            path_err = _check_path_allowed(file_path, list(roots))
+            if path_err:
+                return {"ErrorId": ERR_INVALID_PARAM, "Error": path_err}
         return _msg_to_error(await pool.submit("send_file", file_path))
 
     # send_warn - 发送预警信息到客户端
@@ -1385,6 +1418,21 @@ async def main():
         config.tdxw_path = str(Path(args.dll_path).parent.parent / "TdxW.exe")
 
     logger.info(f"TDX MCP Server 启动 (ports={config.ports})")
+
+    # 安全提示：默认没有认证、默认监听所有网卡 —— 组合起来等于"谁能连上就能用全部工具"。
+    if not config.auth_token and not _is_loopback(config.host):
+        logger.warning(
+            "安全提示：未配置 MCP_AUTH_TOKEN，且监听 %s（外部可达）；"
+            "任何能连到该端口的人都可调用全部工具（含 send_file 发送本机文件）。"
+            "生产环境请设置 MCP_AUTH_TOKEN 或改绑 127.0.0.1。",
+            config.host,
+        )
+    if config.send_file_roots:
+        logger.info("send_file 路径白名单: %s", "; ".join(config.send_file_roots))
+    else:
+        logger.warning(
+            "send_file 未配置路径白名单（TDX_SEND_FILE_ROOTS），任意本机文件都可能被发送"
+        )
 
     pool = PoolManager(config)
 

@@ -21,6 +21,10 @@ def send_file(file_path: str) -> Dict
 >
 > 目前支持的文件类型：`txt`、`pdf`、`html`。
 
+> **安全**：服务默认不限制 `file_path`（历史行为）。设置环境变量
+> `TDX_SEND_FILE_ROOTS`（`;` 分隔多个目录）后，只有这些目录下的文件可被发送，
+> 越界（含 `..` 穿越）返回 `ErrorId:"-5"`。
+
 ## 返回值
 
 | 字段 | 类型 | 说明 |

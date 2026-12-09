@@ -1,7 +1,10 @@
 """配置管理"""
+import logging
 import os
 from dataclasses import dataclass, field
 from pathlib import Path
+
+logger = logging.getLogger(__name__)
 
 # Config.ini section header -> key name (lowercase)
 _INI_SECTION_TDX = "tdx"
@@ -82,10 +85,43 @@ _COORD_ENV_PREFIX = "TDX_COORD_"
 def _read_int_env(name: str, default: int = 0) -> int:
     """Read an integer from environment, returning *default* on missing / invalid."""
     v = os.environ.get(name, "")
-    try:
-        return int(v) if v else default
-    except ValueError:
+    if not v:
         return default
+    try:
+        return int(v)
+    except ValueError:
+        logger.warning("%s=%r 不是整数，使用默认值 %d", name, v, default)
+        return default
+
+
+def _parse_ports(port_str: str) -> list[int]:
+    """解析端口列表。
+
+    非法值给出可读的报错并退出，而不是抛裸 ``ValueError`` 栈
+    （之前 ``TDX_PORT=abc`` 或 ``TDX_PORT=3100,`` 直接崩在启动阶段）。
+    """
+    ports: list[int] = []
+    for raw in port_str.split(","):
+        item = raw.strip()
+        if not item:
+            continue
+        try:
+            port = int(item)
+        except ValueError:
+            raise SystemExit(
+                f"TDX_PORT 含非法端口 {item!r}：应为 1-65535 的整数，多个端口用逗号分隔"
+            )
+        if not (1 <= port <= 65535):
+            raise SystemExit(f"TDX_PORT 端口 {port} 越界：应为 1-65535")
+        ports.append(port)
+    if not ports:
+        raise SystemExit("TDX_PORT 为空：请至少指定一个端口")
+    return ports
+
+
+def _parse_roots(roots_str: str) -> list[str]:
+    """解析目录白名单（``;`` 分隔）。空串 = 不限制。"""
+    return [p.strip() for p in roots_str.split(";") if p.strip()]
 
 
 @dataclass
@@ -99,6 +135,9 @@ class Config:
     max_workers: int = 4
     dll_path: str = ""
     auth_token: str | None = None
+    # send_file 允许发送的目录白名单；空列表 = 不限制（保持历史行为）。
+    # 环境变量 TDX_SEND_FILE_ROOTS，多个目录用 ";" 分隔。
+    send_file_roots: list[str] = field(default_factory=list)
     tdxw_path: str = ""
     tdxw_username: str = ""
     tdxw_password: str = ""
@@ -155,7 +194,7 @@ class Config:
         dll_path_env = os.environ.get("TDX_DLL_PATH", "")
         tdxw_path_env = os.environ.get("TDX_TDXW_PATH", "")
         port_str = os.environ.get("TDX_PORT", "3100")
-        ports = [int(p.strip()) for p in port_str.split(",")]
+        ports = _parse_ports(port_str)
 
         # Derive paths: env > ini
         dll_path = dll_path_env or (
@@ -173,10 +212,11 @@ class Config:
         return cls(
             host=os.environ.get("TDX_HOST", "0.0.0.0"),
             ports=ports,
-            min_workers=int(os.environ.get("TDX_MIN_WORKERS", "2")),
-            max_workers=int(os.environ.get("TDX_MAX_WORKERS", "4")),
+            min_workers=_read_int_env("TDX_MIN_WORKERS", 2),
+            max_workers=_read_int_env("TDX_MAX_WORKERS", 4),
             dll_path=dll_path,
             auth_token=os.environ.get("MCP_AUTH_TOKEN"),
+            send_file_roots=_parse_roots(os.environ.get("TDX_SEND_FILE_ROOTS", "")),
             tdxw_path=tdxw_path,
             tdxw_username=tdxw_username,
             tdxw_password=tdxw_password,

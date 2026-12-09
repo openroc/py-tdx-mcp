@@ -144,6 +144,12 @@ MCP 客户端需要指向 `POST /mcp` 并发送 JSON-RPC 2.0。常见配置形�
 
 `MCP_AUTH_TOKEN` 未设置时不需要 `Authorization` 头（此时服务不做鉴权，请勿暴露到公网）。
 
+> **安全提示**：默认监听 `0.0.0.0` 且不带鉴权 —— 任何能连到该端口的人都能调用**全部**工具，
+> 包括 `send_file`（把本机文件登记到通达信客户端）。
+> 生产环境请设置 `MCP_AUTH_TOKEN`（或改绑 `127.0.0.1`），
+> 并用 `TDX_SEND_FILE_ROOTS` 限定 `send_file` 可发送的目录。
+> 服务启动时若检测到"无鉴权 + 非本机监听"，会打印一条警告。
+
 ---
 
 ## MCP 接口
@@ -288,6 +294,7 @@ curl -s -X POST http://localhost:3100/mcp \
 | `TDX_MIN_WORKERS` | `2` | 工作池最小 worker 数 |
 | `TDX_MAX_WORKERS` | `4` | 工作池最大 worker 数（实测 4 个即见顶） |
 | `MCP_AUTH_TOKEN` | — | 开启后要求 `Authorization: Bearer <token>` |
+| `TDX_SEND_FILE_ROOTS` | — | `send_file` 允许发送的目录白名单（`;` 分隔多个）；**不设置 = 不限制**（保持默认行为） |
 | `TDX_TDXW_USERNAME` / `TDX_TDXW_PASSWORD` | — | 客户端 GUI 自动登录凭据 |
 | `TDX_LOGIN_METHOD` | `sendkeys` | 登录方式 |
 
