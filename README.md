@@ -10,7 +10,7 @@ Python 实现的 **通达信（TDX）MCP Server**：把 TQ 客户端 DLL 的行�
 > 对接。
 
 - **55 个 MCP 工具**：K 线、实时快照、交易日历、财务/经营/一致预期数据、板块成份股、
-  自选股与自建板块（会真的操作通达信客户端界面）。
+  批量接口（一次请求多只）、自选股与自建板块（会真的操作通达信客户端界面）。
 - **多进程工作池**：TQ DLL 不是线程安全的，因此每个请求跑在独立的 worker 进程里；
   worker 池支持弹性伸缩（2→4→2）、死 worker 自愈、客户端崩溃后自动重建。
 - **以文档为基准**：`docs/mcp-api/` 收录了上游 tqcenter 的 47 篇原始文档 + 本项目按官网
@@ -25,6 +25,7 @@ Python 实现的 **通达信（TDX）MCP Server**：把 TQ 客户端 DLL 的行�
 ## 目录
 
 - [环境要求](#环境要求)
+- [当前对接的客户端版本](#当前对接的客户端版本)
 - [快速开始](#快速开始)
 - [MCP 接口](#mcp-接口)
 - [工具清单](#工具清单)
@@ -51,6 +52,23 @@ Python 实现的 **通达信（TDX）MCP Server**：把 TQ 客户端 DLL 的行�
 
 > 通达信客户端必须先启动并登录。DLL 与客户端之间的握手在客户端刚启动时约需 90s，
 > 服务会等待并退避重试，不会因为"客户端还没准备好"就报错。
+
+### 当前对接的客户端版本
+
+本项目当前在下面这版通达信客户端上开发与实测：
+
+| 项 | 值 |
+|----|----|
+| 产品 | 模拟交易 |
+| 模块 | 金融终端（量化模拟） |
+| 版本 | `V7.73` |
+| 客户端构建时间 | 2026/11/12 20:42 |
+| 安装大小 | 162.74 MB |
+
+配套的 TQ DLL 是 `<通达信目录>/PYPlugins/TPythClient.dll`，走**新版 JSON RPC 协议**
+（`InitConnect(json)` / `GetTdxDataStr(run_id, json, timeout)` 等），
+旧的按位置传参导出已全部失效，协议对照与 type 映射见
+[COMPARISON.md](docs/mcp-api/COMPARISON.md) §8。
 
 ---
 
@@ -171,11 +189,11 @@ curl -s -X POST http://localhost:3100/mcp \
 | `get_market_snapshot` | 实时行情快照 | `stockCode` |
 | `get_market_snapshot_batch` | 批量行情快照（一次请求多只） | `stockList` |
 | `get_market_updown_count` | 市场整体涨跌家数（沪/深/京） | — |
-| `get_trading_calendar` | 交易日历 | `market`, `startTime`, `endTime` |
+| `get_trading_calendar` | 交易日历 | `market` |
 | `get_trading_dates` | 交易日列表（`count` 返回最近的 N 个） | `market` |
 | `get_divid_factors` | 分红配送（Bonus/AllotPrice/ShareBonus/Allotment） | `stockCode` |
 | `get_gb_info` | 股本数据（按日期列表） | `stockCode`, `dateList`, `count` |
-| `get_gb_info_by_date` | 股本数据（按日期区间） | `stockCode`, `startDate`, `endDate` |
+| `get_gb_info_by_date` | 股本数据（按日期区间，省略日期则返回全部历史） | `stockCode` |
 | `get_pricevol` | 批量前收盘价/现价/涨幅/总量 | `stockList` |
 | `get_zdt_data` | 批量涨跌停数据（开板次数、封板时间、封单量） | `stockList` |
 | `get_exday_data` | 日线资金统计（委托/撤单/成交/均价） | `stockCode` |
@@ -248,8 +266,12 @@ curl -s -X POST http://localhost:3100/mcp \
 
 > 板块族与刷新族统一返回 `{ErrorId, Error, run_id}`（与上游文档一致）。
 >
+> 批量族（`get_market_snapshot_batch`、`get_stock_info_batch`、`get_more_info_batch`、
+> `get_kzz_info_batch`、`get_stock_mark`、`get_pricevol`、`get_zdt_data`）统一返回
+> `{ErrorId, Data: {代码: 记录}}`，客户端的"股票池业务分页"已在服务端合并成一次结果。
+>
 > `list_type` / `listType` 两种写法都接受（`get_stock_list`、`get_sector_list`、
-> `get_stock_list_in_sector`），按上游文档传参不会被静默忽略。
+> `get_stock_list_in_sector`、`get_sector_list_ds`），按上游文档传参不会被静默忽略。
 
 ---
 
@@ -347,7 +369,7 @@ HTTP POST /mcp
 ```bash
 # 全量单元 + 一致性用例
 python -m pytest tests -q
-# 161 passed, 7 skipped
+# 191 passed, 11 skipped
 
 # 只看逐接口一致性汇总表（需要服务在 3100 端口可用）
 python -m pytest tests/test_mcp_api_docs.py -q -s
@@ -418,9 +440,14 @@ dist\tdx-mcp.exe --port 3100
 
 ## 已知限制
 
-- **上游 13 个交易/委托类接口未实现**（`order_stock`、`query_stock_positions`、
-  `stock_account`、`subscribe_hq` 等）——本项目定位为只读行情服务，且**刻意不暴露**
-  这些工具（有用例断言它们不出现在 `tools/list` 里）。
+- **上游 13 个接口未实现**，分三类（有用例断言它们不出现在 `tools/list` 里）：
+  - 交易/委托类 6 个（`order_stock`、`cancel_order_stock`、`query_stock_orders`、
+    `query_stock_positions`、`query_stock_asset`、`stock_account`）——本项目定位为
+    **只读行情服务**，且**刻意不暴露**，避免误下真单；
+  - 客户端内部功能 3 个（`download_file`、`exe_to_tdx`、`print_to_tdx`）——可接但暂未接；
+  - 行情订阅/选股 4 个（`subscribe_hq`、`unsubscribe_hq`、
+    `get_subscribe_hq_stock_list`、`get_trackzs_etf_info`）——属官网云端能力，
+    本地客户端没有对应 DLL 导出。
 - **有副作用的工具会真的改客户端状态**：`set_mainwnd_gp`（切换主窗口显示的证券）、
   `send_warn`（在客户端建立预警并弹提示）、`send_file`（把文件登记到 TQ 策略数据浏览）、
   `send_bt_data`（写入客户端回测数据区）。回归用例只覆盖它们的**入参校验**，
